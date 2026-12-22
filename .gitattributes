@@ -1,0 +1,3 @@
+# Preserve byte offsets and checksums in document fixtures.
+*.pdf binary
+*.msg binary

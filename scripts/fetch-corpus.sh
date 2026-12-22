@@ -104,11 +104,12 @@ else
 	git -C "$destination" checkout --detach "$revision"
 fi
 
-if command -v git-lfs >/dev/null 2>&1; then
+if git -C "$destination" grep -Iq 'filter=lfs' HEAD -- .gitattributes 2>/dev/null; then
+	if ! command -v git-lfs >/dev/null 2>&1; then
+		printf 'git-lfs is required for corpus %s\n' "$destination" >&2
+		exit 1
+	fi
 	git -C "$destination" lfs pull
-elif git -C "$destination" grep -Iq 'filter=lfs' HEAD -- .gitattributes 2>/dev/null; then
-	printf 'git-lfs is required for corpus %s\n' "$destination" >&2
-	exit 1
 fi
 
 printf '%s %s\n' "$destination" "$(git -C "$destination" rev-parse HEAD)"

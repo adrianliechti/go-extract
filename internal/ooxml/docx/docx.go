@@ -6,11 +6,11 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"math"
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/mdw"
+	"github.com/adrianliechti/go-extract/internal/mdw"
+	"github.com/adrianliechti/go-extract/internal/ooxml/chart"
 	"github.com/adrianliechti/go-extract/internal/ooxml/media"
 	"github.com/adrianliechti/go-extract/internal/ooxml/model"
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
@@ -35,10 +35,17 @@ func Convert(pkg *opc.Package, mainPart string, opts model.Options) (*model.Docu
 		styles: loadStyles(pkg, mainPart),
 		num:    loadNumbering(pkg, mainPart),
 		images: media.NewCollector(pkg, opts),
+		charts: make(chart.Cache),
 		w:      mdw.New(),
 	}
 	c.num.styles = c.styles
+	if err := c.loadNotes(); err != nil {
+		return nil, err
+	}
 	c.renderBlocks(body.Blocks)
+	if err := c.renderNotes(); err != nil {
+		return nil, err
+	}
 	if err := c.w.Err(); err != nil {
 		return nil, err
 	}
@@ -49,19 +56,22 @@ func Convert(pkg *opc.Package, mainPart string, opts model.Options) (*model.Docu
 }
 
 type converter struct {
-	pkg    *opc.Package
-	part   string
-	opts   model.Options
-	rels   opc.Relationships
-	styles *styleTable
-	num    *numbering
-	images *media.Collector
-	w      *mdw.Writer
+	pkg       *opc.Package
+	part      string
+	opts      model.Options
+	rels      opc.Relationships
+	styles    *styleTable
+	num       *numbering
+	images    *media.Collector
+	charts    chart.Cache
+	w         *mdw.Writer
+	notes     map[string]*note
+	noteOrder []*note
 
 	// Instances sharing an abstract definition share its counters. A start
 	// override applies once per instance and level, resetting that shared count.
-	listCounters map[string]int
-	startedLists map[string]bool
+	listCounters map[listKey]int
+	startedLists map[listKey]bool
 
 	// textboxDepth bounds recursion through nested text boxes.
 	textboxDepth int
@@ -94,30 +104,42 @@ func parseBody(pkg *opc.Package, part string) (*body, error) {
 	var b body
 	for {
 		tok, err := dec.Token()
+		if err == io.EOF {
+			return &b, nil
+		}
 		if err != nil {
-			break
+			return nil, fmt.Errorf("%w: %w", ErrBadDocument, err)
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		switch se.Name.Local {
-		case "p":
-			var p paragraph
-			if err := dec.DecodeElement(&p, &se); err == nil {
-				b.Blocks = append(b.Blocks, block{Para: &p})
-			}
-		case "tbl":
-			var t table
-			if err := dec.DecodeElement(&t, &se); err == nil {
-				b.Blocks = append(b.Blocks, block{Table: &t})
+		if se, ok := tok.(xml.StartElement); ok {
+			if _, err := decodeBlock(dec, se, &b.Blocks); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrBadDocument, err)
 			}
 		}
 	}
-	if len(b.Blocks) == 0 {
-		return &b, nil
+}
+
+// decodeBlock preserves the order of paragraphs and tables across the main
+// document, table cells and notes. Deleted or moved-away blocks stay hidden.
+func decodeBlock(dec *xml.Decoder, se xml.StartElement, blocks *[]block) (bool, error) {
+	switch se.Name.Local {
+	case "p":
+		var p paragraph
+		if err := dec.DecodeElement(&p, &se); err != nil {
+			return true, err
+		}
+		*blocks = append(*blocks, block{Para: &p})
+	case "tbl":
+		var t table
+		if err := dec.DecodeElement(&t, &se); err != nil {
+			return true, err
+		}
+		*blocks = append(*blocks, block{Table: &t})
+	case "del", "moveFrom":
+		return true, dec.Skip()
+	default:
+		return false, nil
 	}
-	return &b, nil
+	return true, nil
 }
 
 func newDecoder(data []byte) *xml.Decoder {
@@ -135,8 +157,8 @@ func newDecoder(data []byte) *xml.Decoder {
 
 func (c *converter) renderBlocks(blocks []block) {
 	if c.listCounters == nil {
-		c.listCounters = map[string]int{}
-		c.startedLists = map[string]bool{}
+		c.listCounters = map[listKey]int{}
+		c.startedLists = map[listKey]bool{}
 	}
 	for _, b := range blocks {
 		if c.w.Err() != nil {
@@ -155,42 +177,33 @@ func (c *converter) renderBlocks(blocks []block) {
 func (c *converter) renderParagraph(p *paragraph) {
 	text := c.inlineText(p)
 
-	// A paragraph holding only images emits them as blocks rather than as an
-	// empty paragraph.
-	images := c.paragraphImages(p)
-
-	// Text boxes anchored in this paragraph carry their own block content.
-	// It belongs to the document flow, so it is emitted alongside — after the
-	// paragraph's own text when there is any, in its place when there is not.
-	defer c.renderTextboxes(p)
-
+	defer c.renderAnchors(p)
 	if strings.TrimSpace(text) == "" {
-		if len(images) > 0 {
-			c.w.EndList()
-			for _, img := range images {
-				c.w.Image(img.alt, img.src)
-			}
-		}
 		return
 	}
 
 	styleID := c.styles.paragraphStyle(p.styleID())
+	numID, level, numbered := c.listInfo(p, styleID)
 
 	// Headings come from the paragraph style, either a numeric outline level
 	// or a named Heading style.
-	if level, ok := c.styles.paragraphHeading(p, styleID); ok {
+	if heading, ok := c.styles.paragraphHeading(p, styleID); ok {
+		if numbered {
+			if marker := c.headingNumber(numID, level); marker != "" {
+				text = mdw.EscapeText(marker, mdw.Heading) + " " + text
+			}
+		}
 		c.w.EndList()
-		c.w.Heading(level, text)
-		c.emitImages(images)
+		c.w.Heading(heading, text)
 		return
 	}
 
 	// List membership comes from numbering properties, either directly on the
 	// paragraph or inherited from its style.
-	if numID, level, ok := c.listInfo(p, styleID); ok {
+	if numbered {
 		ordered, start := c.num.format(numID, level)
 		number := c.nextCounter(numID, level, start)
-		if definition, ok := c.num.lookup(numID, level); ok && definition.Format == "none" {
+		if definition, ok := c.num.lookup(numID, level); ok && (definition.Format == "none" || (definition.Hidden && !c.opts.IncludeHidden)) {
 			c.w.EndList()
 			c.w.Block(text)
 		} else if ordered {
@@ -198,7 +211,6 @@ func (c *converter) renderParagraph(p *paragraph) {
 		} else {
 			c.w.ListItem(level, 0, text)
 		}
-		c.emitImages(images)
 		return
 	}
 
@@ -208,36 +220,47 @@ func (c *converter) renderParagraph(p *paragraph) {
 	} else {
 		c.w.Block(text)
 	}
-	c.emitImages(images)
 }
 
-// renderTextboxes emits the block content of every text box anchored in a
-// paragraph. Nesting is bounded because a text box may itself anchor another.
-func (c *converter) renderTextboxes(p *paragraph) {
-	if c.textboxDepth >= maxTextboxDepth {
-		return
+// renderAnchors emits drawings and text boxes next to the paragraph they
+// belong to, including those inside hyperlinks and image-only paragraphs.
+func (c *converter) renderAnchors(p *paragraph) {
+	style := c.styles.paragraphStyle(p.styleID())
+	emit := func(r *run) {
+		if len(r.Images) == 0 && len(r.TxbxParas) == 0 && len(r.Charts) == 0 {
+			return
+		}
+		if !c.opts.IncludeHidden && c.styles.runFormatting(style, r.RPr).Vanish.on() {
+			return
+		}
+		for _, id := range r.Charts {
+			c.charts.Render(c.w, c.pkg, c.rels[id], true)
+		}
+		if !c.opts.SkipImages {
+			for _, img := range r.Images {
+				if ref, ok := c.resolveImage(img.Blip, img.Alt); ok {
+					c.w.EndList()
+					c.w.Image(ref.alt, ref.src)
+				}
+			}
+		}
+		if c.textboxDepth < maxTextboxDepth {
+			c.textboxDepth++
+			for i := range r.TxbxParas {
+				c.w.EndList()
+				c.renderParagraph(&r.TxbxParas[i])
+			}
+			c.textboxDepth--
+		}
 	}
-	c.textboxDepth++
-	defer func() { c.textboxDepth-- }()
-
 	for _, item := range p.Content {
-		if item.Run == nil {
-			continue
+		if item.Run != nil {
+			emit(item.Run)
+		} else if item.Link != nil {
+			for i := range item.Link.Runs {
+				emit(&item.Link.Runs[i])
+			}
 		}
-		for i := range item.Run.TxbxParas {
-			c.w.EndList()
-			c.renderParagraph(&item.Run.TxbxParas[i])
-		}
-	}
-}
-
-func (c *converter) emitImages(images []imageRef) {
-	if len(images) == 0 {
-		return
-	}
-	c.w.EndList()
-	for _, img := range images {
-		c.w.Image(img.alt, img.src)
 	}
 }
 
@@ -259,48 +282,17 @@ func (c *converter) listInfo(p *paragraph, styleID string) (numID string, level 
 	}
 	if np.ILvl != nil {
 		level, _ = strconv.Atoi(np.ILvl.Val)
+	} else if styleID != "" && numID != "" && numID != "0" {
+		// Some producers associate styles with levels in numbering.xml
+		// and put only the list id in styles.xml.
+		for i := range 9 {
+			if lv, ok := c.num.lookup(numID, i); ok && lv.Style == styleID {
+				level = i
+				break
+			}
+		}
 	}
 	return numID, mdw.ClampListDepth(level), numID != "" && numID != "0"
-}
-
-// nextCounter advances an abstract list's count and resets only descendants
-// whose own restart threshold includes this occurrence of an ancestor.
-func (c *converter) nextCounter(numID string, level, start int) int {
-	identity := "num:" + numID
-	if abstract, ok := c.num.numToAbstract[numID]; ok {
-		identity = "abstract:" + abstract
-	}
-	key := identity + ":" + strconv.Itoa(level)
-	cur, seen := c.listCounters[key]
-	if !seen {
-		cur = start
-	} else if cur < math.MaxInt {
-		cur++
-	}
-	instance := numID + ":" + strconv.Itoa(level)
-	if override, ok := c.num.starts[numID][level]; ok && !c.startedLists[instance] {
-		cur = override
-	}
-	c.startedLists[instance] = true
-	c.listCounters[key] = cur
-
-	for deeper := level + 1; deeper < 9; deeper++ {
-		threshold := deeper
-		if definition, ok := c.num.lookup(numID, deeper); ok {
-			threshold = definition.Restart
-		}
-		if level < threshold {
-			delete(c.listCounters, identity+":"+strconv.Itoa(deeper))
-		}
-	}
-	for ancestor := 0; ancestor < level; ancestor++ {
-		key := identity + ":" + strconv.Itoa(ancestor)
-		if _, seen := c.listCounters[key]; !seen {
-			_, initial := c.num.format(numID, ancestor)
-			c.listCounters[key] = initial
-		}
-	}
-	return cur
 }
 
 // ── tables ───────────────────────────────────────────────────────────

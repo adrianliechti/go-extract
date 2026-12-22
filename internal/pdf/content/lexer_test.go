@@ -269,3 +269,40 @@ func TestEmptyStream(t *testing.T) {
 		t.Errorf("got %d ops, want 0", len(got))
 	}
 }
+
+func TestObjectReferencesAndNames(t *testing.T) {
+	data := []byte(" << /A#20B [2 5 R 2 3 4 true null false] >> endobj")
+	o, n, err := ParseObject(data)
+	if err != nil || string(data[n:]) != " endobj" {
+		t.Fatal(n, err)
+	}
+	a := o.(Dict)["A B"].(Array)
+	if len(a) != 7 || a[0] != (Ref{2, 5}) || a[1] != Integer(2) || a[3] != Integer(4) || a[4] != Bool(true) || a[5] != (Null{}) || a[6] != Bool(false) {
+		t.Fatalf("operands: %#v", a)
+	}
+	if _, _, err := ParseObject(bytes.Repeat([]byte{'['}, 160)); err == nil {
+		t.Fatal("deeply nested object accepted")
+	}
+	if _, _, err := ParseObject(bytes.Repeat([]byte{'7'}, 410)); err == nil {
+		t.Fatal("nonfinite object accepted")
+	}
+}
+
+func FuzzPDFObjects(f *testing.F) {
+	f.Add([]byte("<< /Name [(A) 4 0 R <6a> true] >>"))
+	f.Add([]byte("BT 1 0 0 1 12 34 Tm [(a) -100 (b)] TJ ET"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if _, n, err := ParseObject(data); err == nil && (n <= 0 || n > len(data)) {
+			t.Fatalf("invalid object length %d", n)
+		}
+		_ = Walk(data, func(Operation) error { return nil })
+	})
+}
+
+func TestOutOfRangeDrawingCoordinatesPreserveText(t *testing.T) {
+	input := "BT (first) Tj ET q " + string(bytes.Repeat([]byte{'9'}, 308)) + " 30 m Q BT (last) Tj ET"
+	got := ops(t, input)
+	if len(got) != 8 || got[1].Operator != "Tj" || got[6].Operator != "Tj" || string(got[6].Operands[0].(String)) != "last" {
+		t.Fatalf("unexpected operations: %v", got)
+	}
+}

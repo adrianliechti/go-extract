@@ -3,15 +3,17 @@ package pdf
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"io"
+	"math/bits"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	"github.com/adrianliechti/go-extract/internal/model"
+	"github.com/adrianliechti/go-extract/internal/pdf/content"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 // ProcessFile reads a PDF from disk and processes it according to opts.
@@ -36,55 +38,42 @@ func Process(ctx context.Context, data []byte, opts Options) (*Result, error) {
 	}
 
 	res := &Result{
-		PageCount: uint32(doc.xref.PageCount),
+		PageCount: uint32(len(doc.xref.Pages)),
 		Title:     doc.title(),
 	}
 
-	// Keep classification independent of the requested pipeline depth. Hidden
-	// OCR layers can be added later as an explicit Mixed-document fallback.
-	pages, err := doc.extract(ctx, opts.Pages, false)
+	pages, err := doc.extract(ctx, opts.Pages, opts.UseEmbeddedOCR)
 	if err != nil {
 		return nil, err
 	}
-
-	var items []TextItem
-	for _, p := range pages {
-		items = append(items, p.items...)
-	}
-
-	res.Type, res.Confidence, res.PagesNeedingOCR, res.OCRReasonsByPage = classify(pages)
-	res.Layout = analyseLayout(pages)
-	quality := analyzeTextQuality(items)
-	res.HasEncodingIssues = quality.hasEncodingIssues
-	mergeOCRResults(res, quality)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	if opts.Mode == ModeDetectOnly {
-		res.ProcessingTime = time.Since(start)
-		return res, nil
-	}
-
-	textItems := items[:0:0]
-	for _, it := range items {
-		if it.Type.Kind == KindText || it.Type.Kind == KindFormField {
-			textItems = append(textItems, it)
+	for _, page := range pages {
+		if page.usedEmbeddedOCR {
+			res.PagesUsingEmbeddedOCR = append(res.PagesUsingEmbeddedOCR, page.page)
 		}
 	}
 
-	stats := calculateFontStats(textItems)
+	res.Type, res.Confidence, res.PagesNeedingOCR, res.OCRReasonsByPage = classify(pages)
+	var lines []TextLine
+	res.Layout, lines, err = analyseLayout(ctx, pages, opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	for _, page := range res.OCRReasonsByPage {
+		if slices.Contains(page.Reasons, OCRReasonSuspectedGarbledText) {
+			res.HasEncodingIssues = true
+			break
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	if opts.Mode == ModeAnalyze {
+	if opts.Mode != ModeFull {
 		res.ProcessingTime = time.Since(start)
 		return res, nil
 	}
 
-	mdOpts := DefaultMarkdownOptions()
-	res.Markdown = toMarkdownFromPages(pages, stats, mdOpts)
+	res.Markdown = toMarkdown(lines, calculateFontStats(lines), DefaultMarkdownOptions())
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -95,7 +84,7 @@ func Process(ctx context.Context, data []byte, opts Options) (*Result, error) {
 
 // extract runs the content stream of every selected page. pages holds 1-indexed
 // page numbers; an empty slice means the whole document.
-func (d *document) extract(ctx context.Context, pages []uint32, includeInvisible bool) ([]pageExtraction, error) {
+func (d *document) extract(ctx context.Context, pages []uint32, useEmbeddedOCR bool) ([]pageExtraction, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -104,8 +93,8 @@ func (d *document) extract(ctx context.Context, pages []uint32, includeInvisible
 		selected[p] = true
 	}
 
-	out := make([]pageExtraction, 0, d.xref.PageCount)
-	for n := 1; n <= d.xref.PageCount; n++ {
+	out := make([]pageExtraction, 0, len(d.xref.Pages))
+	for n := 1; n <= len(d.xref.Pages); n++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -114,57 +103,92 @@ func (d *document) extract(ctx context.Context, pages []uint32, includeInvisible
 		}
 		// A page that fails to parse should not sink the whole document:
 		// real-world PDFs routinely carry one corrupt page among good ones.
-		pe, err := extractPage(ctx, d.xref, n, includeInvisible)
+		pe, err := d.extractPage(ctx, n, false)
+		if useEmbeddedOCR && err == nil && pe.hasInvisibleText && likelyScan(pe, &d.xref.Pages[n-1]) {
+			// Reuse the decoded stream and font cache. Keep the visible
+			// result if an optional text layer adds nothing or is damaged.
+			layer, layerErr := d.extractPage(ctx, n, true)
+			if errors.Is(layerErr, model.ErrResourceLimit) {
+				return nil, layerErr
+			}
+			if layerErr == nil && countTextItems(layer) > countTextItems(pe) {
+				pe = layer
+				pe.usedEmbeddedOCR = true
+			}
+		}
 		// Cancellation must abort extraction, not turn a page into an OCR fallback.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if d.xref.Err() != nil {
+			return nil, d.xref.Err()
+		}
+		if errors.Is(err, model.ErrResourceLimit) {
+			return nil, err
+		}
 		if err != nil {
 			pe.failed = true
-			out = append(out, pe)
-			continue
 		}
 		out = append(out, pe)
 	}
 	return out, nil
 }
 
-// mergeOCRResults folds extracted-text quality signals into detector output.
-// A text-based document can still contain individual pages with broken CMaps.
-func mergeOCRResults(res *Result, quality textQualityReport) {
-	reasons := map[uint32][]string{}
-	for _, entry := range res.OCRReasonsByPage {
-		for _, reason := range entry.Reasons {
-			addOCRReason(reasons, entry.Page, reason)
+// Scan producers often store only strips of ink on a white background.
+// Estimate their coverage on an 8 by 8 grid so overlapping images and
+// repeated logos count once, without having to decode any image data.
+func likelyScan(p pageExtraction, attrs *reader.Page) bool {
+	visible := countTextItems(p)
+	if !p.hasImages || p.failed || visible >= minTextItemsPerPage {
+		return false
+	}
+	box := attrs.CropBox
+	if box == nil {
+		box = attrs.MediaBox
+	}
+	if box == nil {
+		return false
+	}
+	w, h := box[2]-box[0], box[3]-box[1]
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	// A short letter can occupy only the top quarter of an otherwise
+	// blank page. Require more coverage if the page also has printed text.
+	required := 16
+	if visible > 0 {
+		required = 32
+	}
+	var covered uint64
+	for _, it := range p.items {
+		if it.Type.Kind != KindImage || it.Width <= 0 || it.Height <= 0 {
+			continue
+		}
+		var columns uint64
+		for x := range 8 {
+			if it.X < w*float32(x+1)/8 && it.X+it.Width > w*float32(x)/8 {
+				columns |= 1 << x
+			}
+		}
+		for y := range 8 {
+			if it.Y < h*float32(y+1)/8 && it.Y+it.Height > h*float32(y)/8 {
+				covered |= columns << (8 * y)
+			}
+		}
+		if bits.OnesCount64(covered) >= required {
+			return true
 		}
 	}
-	for page, pageReasons := range quality.reasons {
-		for _, reason := range pageReasons {
-			addOCRReason(reasons, page, reason)
-		}
-	}
-
-	pages := make([]uint32, 0, len(reasons))
-	for page := range reasons {
-		pages = append(pages, page)
-	}
-	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-
-	res.PagesNeedingOCR = pages
-	res.OCRReasonsByPage = make([]PageOCRReasons, 0, len(pages))
-	for _, page := range pages {
-		res.OCRReasonsByPage = append(res.OCRReasonsByPage, PageOCRReasons{
-			Page: page, Reasons: reasons[page],
-		})
-	}
+	return false
 }
 
 // document wraps a loaded PDF.
 type document struct {
-	xref *model.XRefTable
+	xref  *reader.File
+	fonts map[content.Ref]*pageFont
 }
 
-// load opens a PDF, mapping pdfcpu's failure modes onto this package's errors.
+// load opens the document without consulting system font or configuration files.
 func load(ctx context.Context, data []byte, password string) (*document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -173,68 +197,34 @@ func load(ctx context.Context, data []byte, password string) (*document, error) 
 		return nil, ErrNotAPDF
 	}
 
-	// Use built-in defaults without reading or creating configuration, font,
-	// or certificate directories, or changing pdfcpu's process-wide settings.
-	conf := model.NewStatelessConfiguration()
-	// Real-world PDFs frequently violate the spec in ways that do not affect
-	// text extraction, so validation is deliberately permissive.
-	conf.ValidationMode = model.ValidationRelaxed
-	conf.UserPW = password
-	conf.OwnerPW = password
-
-	doc, err := pdfcpu.Read(ctx, bytes.NewReader(data), conf)
+	xref, err := reader.Open(ctx, data, password)
 	if err != nil {
-		if isEncryptionError(err) {
-			return nil, ErrEncrypted
-		}
-		return nil, fmt.Errorf("pdf: %w", err)
+		return nil, err
 	}
-
-	if err := doc.XRefTable.EnsurePageCount(); err != nil {
-		return nil, fmt.Errorf("pdf: page count: %w", err)
-	}
-	return &document{xref: doc.XRefTable}, nil
+	return &document{xref: xref, fonts: make(map[content.Ref]*pageFont)}, nil
 }
 
 // looksLikePDF checks for the %PDF- header. Some generators emit leading
 // whitespace or a byte-order mark, so the header is searched for near the
 // start rather than required at offset zero.
 func looksLikePDF(data []byte) bool {
-	const window = 1024
-	head := data
-	if len(head) > window {
-		head = head[:window]
-	}
-	return bytes.Contains(head, []byte("%PDF-"))
-}
-
-func isEncryptionError(err error) bool {
-	if err == nil {
+	head := data[:min(1024, len(data))]
+	before, _, ok := bytes.Cut(head, []byte("%PDF-"))
+	if !ok {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	for _, s := range []string{"password", "encrypt", "decrypt", "permission"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
+	if len(bytes.TrimSpace(bytes.TrimPrefix(before, []byte("\xef\xbb\xbf")))) == 0 {
+		return true
 	}
-	return false
+	// A stored archive entry may contain a complete PDF near byte zero.
+	// Accept textual printer preambles only with additional PDF structure.
+	return bytes.IndexByte(before, 0) < 0 && bytes.Contains(data, []byte("endobj")) && bytes.Contains(data, []byte("xref"))
 }
 
 // title returns the document title from the Info dictionary, if present.
 func (d *document) title() string {
-	if d.xref.Info == nil {
-		return ""
-	}
-	info, err := d.xref.DereferenceDict(*d.xref.Info)
-	if err != nil || info == nil {
-		return ""
-	}
-	s, err := d.xref.DereferenceText(info["Title"])
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(s)
+	title, _ := d.xref.Resolve(d.xref.Info["Title"]).(content.String)
+	return strings.TrimSpace(decodeTextString(title))
 }
 
 // ProcessReader processes a PDF read from r.

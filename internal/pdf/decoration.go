@@ -16,10 +16,16 @@ func (r decorationRule) width() float32 { return r.x2 - r.x1 }
 // markTextDecorations correlates painted horizontal rules with text. PDF has
 // no underline or strikeout text flag; both are separate path operations.
 func markTextDecorations(items []TextItem, rects []Rect, lines []Line, page uint32) {
-	rules := decorationRules(rects, lines, page)
-	if len(rules) == 0 {
+	if len(items) == 0 || len(lines)+len(rects) > 4*maxGridSegments {
 		return
 	}
+	rules := decorationRules(rects, lines, page)
+	if len(rules) == 0 || len(rules) > maxGridSegments*maxGridSegments/(len(items)+len(rules)) {
+		return
+	}
+	// Sorting once lets each rule stop as soon as three matching levels
+	// have been found. A separate sorted slice per rule is unnecessary.
+	sort.Slice(rules, func(i, j int) bool { return rules[i].y < rules[j].y })
 	tabular := make([]bool, len(rules))
 	for i, rule := range rules {
 		tabular[i] = isTabularDecorationRule(rule, rules, items, page)
@@ -97,7 +103,8 @@ func ruleStrikesItem(rule decorationRule, item *TextItem) bool {
 // span repeats at several y-levels, or one rule crosses several column-sized
 // gaps between text items.
 func isTabularDecorationRule(rule decorationRule, rules []decorationRule, items []TextItem, page uint32) bool {
-	var levels []float32
+	uniqueLevels := 0
+	var last float32
 	for _, other := range rules {
 		minWidth := minF32(rule.width(), other.width())
 		maxWidth := maxF32(rule.width(), other.width())
@@ -105,21 +112,13 @@ func isTabularDecorationRule(rule decorationRule, rules []decorationRule, items 
 			continue
 		}
 		overlap := minF32(rule.x2, other.x2) - maxF32(rule.x1, other.x1)
-		if overlap >= minWidth*0.8 {
-			levels = append(levels, other.y)
-		}
-	}
-	sort.Slice(levels, func(i, j int) bool { return levels[i] < levels[j] })
-	uniqueLevels := 0
-	last := float32(0)
-	for _, y := range levels {
-		if uniqueLevels == 0 || absF32(y-last) > 2 {
+		if overlap >= minWidth*0.8 && (uniqueLevels == 0 || other.y-last > 2) {
 			uniqueLevels++
-			last = y
+			last = other.y
+			if uniqueLevels >= 3 {
+				return true
+			}
 		}
-	}
-	if uniqueLevels >= 3 {
-		return true
 	}
 
 	var matched []*TextItem

@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"archive/zip"
 	"context"
 	"strconv"
 
@@ -25,10 +26,15 @@ func (e *Extractor) Supports(input model.Input) bool {
 // Extract exposes regular archive entries as recursively dispatched
 // attachments.
 func (e *Extractor) Extract(ctx context.Context, input model.Input) (*model.Document, error) {
+	return e.ExtractOpened(ctx, input, nil)
+}
+
+// ExtractOpened reuses an optional ZIP directory from document detection.
+func (e *Extractor) ExtractOpened(ctx context.Context, input model.Input, zr *zip.Reader) (*model.Document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	doc, err := convert(input.Data, input.Name, e.Options)
+	doc, err := convert(input.Data, input.Name, e.Options, zr)
 	if err != nil {
 		return nil, err
 	}

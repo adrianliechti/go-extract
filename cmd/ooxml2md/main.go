@@ -19,7 +19,7 @@ func main() {
 		prefix     = flag.String("image-prefix", "", "path prefix for image links (defaults to the images directory name)")
 		skipImages = flag.Bool("no-images", false, "omit images entirely")
 		notes      = flag.Bool("notes", false, "include PowerPoint speaker notes")
-		hidden     = flag.Bool("include-hidden", false, "include hidden worksheets and slides")
+		hidden     = flag.Bool("include-hidden", false, "include hidden text, spreadsheet content and slides")
 		sheetNames = flag.Bool("sheet-names", false, "always emit a heading per spreadsheet sheet")
 		quiet      = flag.Bool("quiet", false, "suppress the summary written to stderr")
 	)

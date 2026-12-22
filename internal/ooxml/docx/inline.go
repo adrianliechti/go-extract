@@ -3,7 +3,7 @@ package docx
 import (
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/mdw"
+	"github.com/adrianliechti/go-extract/internal/mdw"
 	"github.com/adrianliechti/go-extract/internal/ooxml/media"
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
 )
@@ -54,14 +54,11 @@ func (c *converter) inlineTextContext(p *paragraph, context mdw.TextContext) str
 		}
 	}
 
-	emit := func(source *run, linkTarget string) {
-		if !c.w.Admit(uint64(b.Len()) + uint64(pendingSpace.Len()) + uint64(len(source.Text))) {
+	emitText := func(r *run, linkTarget string) {
+		if !c.w.Admit(uint64(b.Len()) + uint64(pendingSpace.Len()) + uint64(len(r.Text))) {
 			return
 		}
-		r := *source
-		formatting := c.styles.runFormatting(styleID, source.RPr)
-		r.RPr = &formatting
-		txt := runText(&r)
+		txt := r.Text
 		if txt == "" {
 			return
 		}
@@ -100,7 +97,7 @@ func (c *converter) inlineTextContext(p *paragraph, context mdw.TextContext) str
 		}
 
 		if code {
-			core = codeSpan(strings.ReplaceAll(strings.ReplaceAll(core, "\r", " "), "\n", " "))
+			core = mdw.CodeSpan(strings.ReplaceAll(strings.ReplaceAll(core, "\r", " "), "\n", " "))
 			if context == mdw.TableCell {
 				core = strings.ReplaceAll(core, "|", `\|`)
 			}
@@ -109,6 +106,14 @@ func (c *converter) inlineTextContext(p *paragraph, context mdw.TextContext) str
 			core = mdw.EscapeFragment(core, context, &lineStart)
 		}
 
+		if v := r.RPr.VertAlign; v != nil {
+			switch v.Val {
+			case "superscript":
+				core = "<sup>" + core + "</sup>"
+			case "subscript":
+				core = "<sub>" + core + "</sub>"
+			}
+		}
 		if linkTarget != "" {
 			core = mdw.Link(core, linkTarget)
 		}
@@ -117,6 +122,30 @@ func (c *converter) inlineTextContext(p *paragraph, context mdw.TextContext) str
 		}
 		b.WriteString(core)
 		pendingSpace.WriteString(trail)
+	}
+
+	emit := func(source *run, target string) {
+		format := c.styles.runFormatting(styleID, source.RPr)
+		if format.Vanish.on() && !c.opts.IncludeHidden {
+			return
+		}
+		r := run{RPr: &format}
+		for _, ref := range source.Notes {
+			r.Text = ref.before
+			emitText(&r, target)
+			if n := c.notes[ref.label]; n != nil {
+				closeAll()
+				flushSpace()
+				b.WriteString("[^" + ref.label + "]")
+				lineStart = false
+				if !n.referenced {
+					n.referenced = true
+					c.noteOrder = append(c.noteOrder, n)
+				}
+			}
+		}
+		r.Text = source.Text
+		emitText(&r, target)
 	}
 
 	for _, item := range p.Content {
@@ -148,26 +177,6 @@ func (c *converter) inlineTextContext(p *paragraph, context mdw.TextContext) str
 	return strings.TrimRight(b.String(), " \t")
 }
 
-// Code spans contain literal text: backslash escaping would change their
-// contents. A longer backtick delimiter (and boundary padding when needed)
-// keeps authored backticks inside the span under CommonMark's code-span rules.
-func codeSpan(text string) string {
-	longest, current := 0, 0
-	for _, r := range text {
-		if r == '`' {
-			current++
-			longest = max(longest, current)
-		} else {
-			current = 0
-		}
-	}
-	delimiter := strings.Repeat("`", longest+1)
-	if strings.HasPrefix(text, "`") || strings.HasSuffix(text, "`") {
-		text = " " + text + " "
-	}
-	return delimiter + text + delimiter
-}
-
 // splitSpace separates leading and trailing whitespace from the core text.
 func splitSpace(s string) (lead, core, trail string) {
 	core = strings.TrimLeft(s, " \t")
@@ -176,9 +185,6 @@ func splitSpace(s string) (lead, core, trail string) {
 	trail = core[len(trimmed):]
 	return lead, trimmed, trail
 }
-
-// runText returns a run's visible text, already normalised during parsing.
-func runText(r *run) string { return r.Text }
 
 func (r *run) bold() bool {
 	return r.RPr != nil && r.RPr.Bold.on()
@@ -216,39 +222,6 @@ func (c *converter) linkTarget(h *hyperlink) string {
 		return "#" + h.Anchor
 	}
 	return ""
-}
-
-// paragraphImages collects every image referenced by a paragraph's runs.
-func (c *converter) paragraphImages(p *paragraph) []imageRef {
-	if c.opts.SkipImages {
-		return nil
-	}
-	var out []imageRef
-	for _, item := range p.Content {
-		runs := []*run{}
-		switch {
-		case item.Run != nil:
-			runs = append(runs, item.Run)
-		case item.Link != nil:
-			for i := range item.Link.Runs {
-				runs = append(runs, &item.Link.Runs[i])
-			}
-		}
-		for _, r := range runs {
-			out = append(out, c.runImages(r)...)
-		}
-	}
-	return out
-}
-
-func (c *converter) runImages(r *run) []imageRef {
-	var out []imageRef
-	for _, img := range r.Images {
-		if ref, ok := c.resolveImage(img.Blip, img.Alt); ok {
-			out = append(out, ref)
-		}
-	}
-	return out
 }
 
 // resolveImage selects an available blip source and collects the image.

@@ -4,17 +4,15 @@ import (
 	"context"
 	"strings"
 
+	"github.com/adrianliechti/go-extract/internal/pdf/content"
 	"github.com/adrianliechti/go-extract/internal/pdf/font"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 // pageFont is a font resource prepared for decoding: everything needed to turn
 // the raw bytes of a show-text operand into text, and to advance the text
 // matrix by the right amount.
 type pageFont struct {
-	// name is the resource name the content stream selects with Tf.
-	name string
 	// baseFont is the /BaseFont value, used for the style heuristics.
 	baseFont string
 
@@ -38,38 +36,58 @@ type pageFont struct {
 }
 
 // buildPageFonts prepares every font in a page's resource dictionary.
-func buildPageFonts(ctx context.Context, xref *model.XRefTable, resources types.Dict) map[string]*pageFont {
+func buildPageFonts(ctx context.Context, xref *reader.File, resources content.Dict, cache map[content.Ref]*pageFont) map[string]*pageFont {
 	out := map[string]*pageFont{}
-	fonts := dictOf(xref, resources["Font"])
+	fonts := xref.Dict(resources["Font"])
 	for name, ref := range fonts {
 		if ctx.Err() != nil {
 			break
 		}
-		fd := dictOf(xref, ref)
-		if fd == nil {
+		id, indirect := ref.(content.Ref)
+		if indirect && cache[id] != nil {
+			out[string(name)] = cache[id]
 			continue
 		}
-		out[name] = buildPageFont(ctx, xref, name, fd)
+		fd := xref.Dict(ref)
+		if fd == nil {
+			// A damaged resource reference sometimes still names a standard
+			// font. Recover its metrics without guessing at arbitrary F1 IDs.
+			if widths := coreFontWidths(string(name)); widths != nil {
+				encoding := font.StandardEncoding()
+				if name == "Symbol" {
+					encoding = font.SymbolEncoding()
+				}
+				out[string(name)] = &pageFont{
+					baseFont: string(name), widths: widths, encoding: encoding,
+					isBold: isBoldFont(string(name)), isItalic: isItalicFont(string(name)),
+				}
+			}
+			continue
+		}
+		f := buildPageFont(xref, fd)
+		if indirect && cache != nil {
+			cache[id] = f
+		}
+		out[string(name)] = f
 	}
 	return out
 }
 
-func buildPageFont(ctx context.Context, xref *model.XRefTable, name string, fd types.Dict) *pageFont {
+func buildPageFont(xref *reader.File, fd content.Dict) *pageFont {
 	f := &pageFont{
-		name:     name,
 		baseFont: nameOf(xref, fd["BaseFont"]),
 	}
 
 	subtype := nameOf(xref, fd["Subtype"])
 	f.cid = subtype == "Type0"
 
-	f.buildEncoding(xref, fd, subtype)
+	needsGIDs := f.buildEncoding(xref, fd, subtype)
 	f.widths = parseFontWidths(xref, fd)
 	if f.widths == nil {
-		f.widths = coreFontWidths(ctx, f.baseFont)
+		f.widths = coreFontWidths(f.baseFont)
 	}
 	f.toUnicode = buildToUnicode(xref, fd)
-	f.buildStyle(xref, fd)
+	f.buildStyle(xref, fd, needsGIDs)
 
 	return f
 }
@@ -77,23 +95,19 @@ func buildPageFont(ctx context.Context, xref *model.XRefTable, name string, fd t
 // buildEncoding resolves the font's character-code interpretation: a base
 // encoding plus Differences for simple fonts, or the CMap named by /Encoding
 // for composite ones.
-func (f *pageFont) buildEncoding(xref *model.XRefTable, fd types.Dict, subtype string) {
-	enc := deref(xref, fd["Encoding"])
+func (f *pageFont) buildEncoding(xref *reader.File, fd content.Dict, subtype string) bool {
+	enc := xref.Resolve(fd["Encoding"])
 
 	if f.cid {
 		switch e := enc.(type) {
-		case types.Name:
-			f.vertical = isVerticalCMapName(e.Value())
-		case types.StreamDict:
+		case content.Name:
+			f.vertical = isVerticalCMapName(string(e))
+		case *content.Stream:
 			if c := parseCMap(streamBytesOf(xref, fd["Encoding"])); c != nil {
 				f.vertical = c.vertical
 			}
 		}
-		// Composite fonts always use multi-byte codes; the CID-to-glyph
-		// mapping only matters when a ToUnicode CMap is absent, which
-		// gidToRune covers below.
-		f.loadEmbeddedGIDMap(xref, descriptorOf(xref, fd))
-		return
+		return true
 	}
 
 	// Simple fonts: start from a base encoding, then apply Differences.
@@ -101,13 +115,13 @@ func (f *pageFont) buildEncoding(xref *model.XRefTable, fd types.Dict, subtype s
 	symbolic := f.symbolic(xref, fd)
 
 	switch e := enc.(type) {
-	case types.Name:
-		if base, ok := font.BaseEncoding(e.Value()); ok {
+	case content.Name:
+		if base, ok := font.BaseEncoding(string(e)); ok {
 			table = *base
 		} else {
 			table = *font.StandardEncoding()
 		}
-	case types.Dict:
+	case content.Dict:
 		if base, ok := font.BaseEncoding(nameOf(xref, e["BaseEncoding"])); ok {
 			table = *base
 		} else if symbolic {
@@ -115,7 +129,7 @@ func (f *pageFont) buildEncoding(xref *model.XRefTable, fd types.Dict, subtype s
 		} else {
 			table = *font.StandardEncoding()
 		}
-		applyDifferences(xref, arrayOf(xref, e["Differences"]), &table)
+		applyDifferences(xref, xref.Array(e["Differences"]), &table)
 	default:
 		if symbolic {
 			table = *font.SymbolEncoding()
@@ -128,14 +142,12 @@ func (f *pageFont) buildEncoding(xref *model.XRefTable, fd types.Dict, subtype s
 
 	// Symbolic TrueType fonts commonly ignore the encoding entirely and index
 	// the embedded font's (3,0) cmap directly, so keep the glyph map to hand.
-	if subtype == "TrueType" && symbolic {
-		f.loadEmbeddedGIDMap(xref, descriptorOf(xref, fd))
-	}
+	return subtype == "TrueType" && symbolic
 }
 
 // symbolic reports the descriptor's symbolic flag (bit 3).
-func (f *pageFont) symbolic(xref *model.XRefTable, fd types.Dict) bool {
-	desc := descriptorOf(xref, fd)
+func (f *pageFont) symbolic(xref *reader.File, fd content.Dict) bool {
+	desc := xref.FontDescriptor(fd)
 	if desc == nil {
 		return false
 	}
@@ -146,72 +158,25 @@ func (f *pageFont) symbolic(xref *model.XRefTable, fd types.Dict) bool {
 // applyDifferences overlays an encoding dictionary's Differences array, which
 // is a sequence of starting codes each followed by the glyph names to assign
 // from that code onward.
-func applyDifferences(xref *model.XRefTable, diff types.Array, table *[256]string) {
+func applyDifferences(xref *reader.File, diff content.Array, table *[256]string) {
 	code := 0
 	for _, o := range diff {
-		switch v := deref(xref, o).(type) {
-		case types.Integer:
+		switch v := xref.Resolve(o).(type) {
+		case content.Integer:
 			code = int(v)
-		case types.Float:
+		case content.Real:
 			code = int(v)
-		case types.Name:
+		case content.Name:
 			if code >= 0 && code < 256 {
-				table[code] = v.Value()
+				table[code] = string(v)
 			}
 			code++
 		}
 	}
 }
 
-// descriptorOf returns a font's descriptor, following Type0 fonts through to
-// their descendant CIDFont.
-func descriptorOf(xref *model.XRefTable, fd types.Dict) types.Dict {
-	if d := dictOf(xref, fd["FontDescriptor"]); d != nil {
-		return d
-	}
-	desc := arrayOf(xref, fd["DescendantFonts"])
-	if len(desc) == 0 {
-		return nil
-	}
-	cidFont := dictOf(xref, desc[0])
-	if cidFont == nil {
-		return nil
-	}
-	return dictOf(xref, cidFont["FontDescriptor"])
-}
-
-// fontFileOf returns the embedded font program from a descriptor, whichever of
-// the three FontFile keys carries it.
-func fontFileOf(xref *model.XRefTable, desc types.Dict) []byte {
-	for _, key := range []string{"FontFile2", "FontFile3", "FontFile"} {
-		if b := streamBytesOf(xref, desc[key]); len(b) > 0 {
-			return b
-		}
-	}
-	return nil
-}
-
-// loadEmbeddedGIDMap parses the embedded font program and keeps its glyph-to
-// -Unicode mapping, the last resort for fonts with no usable ToUnicode CMap.
-func (f *pageFont) loadEmbeddedGIDMap(xref *model.XRefTable, desc types.Dict) {
-	if desc == nil {
-		return
-	}
-	data := fontFileOf(xref, desc)
-	if len(data) == 0 {
-		return
-	}
-	face, err := font.Parse(data)
-	if err != nil {
-		return
-	}
-	if m := face.GIDToUnicode(); len(m) > 0 {
-		f.gidToRune = m
-	}
-}
-
 // buildToUnicode loads the font's ToUnicode CMap, if it has one.
-func buildToUnicode(xref *model.XRefTable, fd types.Dict) *cmap {
+func buildToUnicode(xref *reader.File, fd content.Dict) *cmap {
 	if b := streamBytesOf(xref, fd["ToUnicode"]); len(b) > 0 {
 		return parseCMap(b)
 	}
@@ -222,11 +187,11 @@ func buildToUnicode(xref *model.XRefTable, fd types.Dict) *cmap {
 // to the descriptor flags and then to the embedded font program. Subset
 // generators routinely write an upright descriptor for a genuinely italic
 // face, so the embedded program is consulted whenever a flag is still unset.
-func (f *pageFont) buildStyle(xref *model.XRefTable, fd types.Dict) {
+func (f *pageFont) buildStyle(xref *reader.File, fd content.Dict, needsGIDs bool) {
 	f.isBold = isBoldFont(f.baseFont)
 	f.isItalic = isItalicFont(f.baseFont)
 
-	desc := descriptorOf(xref, fd)
+	desc := xref.FontDescriptor(fd)
 	if desc == nil {
 		return
 	}
@@ -243,11 +208,14 @@ func (f *pageFont) buildStyle(xref *model.XRefTable, fd types.Dict) {
 		}
 	}
 
-	if f.isBold && f.isItalic {
+	if f.isBold && f.isItalic && !needsGIDs {
 		return
 	}
-	if data := fontFileOf(xref, desc); len(data) > 0 {
+	for _, data := range xref.FontPrograms(fd) {
 		if face, err := font.Parse(data); err == nil {
+			if needsGIDs {
+				f.gidToRune = face.GIDToUnicode()
+			}
 			f.isItalic = f.isItalic || face.IsItalic() || absF32(face.ItalicAngle()) >= 4.0
 			f.isBold = f.isBold || face.IsBold()
 			// A bare CFF program (FontFile3) has no OS/2 table, but its Name
@@ -257,6 +225,7 @@ func (f *pageFont) buildStyle(xref *model.XRefTable, fd types.Dict) {
 				f.isItalic = f.isItalic || isItalicFont(ps)
 				f.isBold = f.isBold || isBoldFont(ps)
 			}
+			break
 		}
 	}
 }

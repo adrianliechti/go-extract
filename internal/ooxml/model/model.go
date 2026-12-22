@@ -65,6 +65,6 @@ type Options struct {
 	SheetNames bool
 	// SlideNotes includes PowerPoint speaker notes.
 	SlideNotes bool
-	// IncludeHidden includes hidden worksheets and slides.
+	// IncludeHidden includes hidden text, spreadsheet content and slides.
 	IncludeHidden bool
 }

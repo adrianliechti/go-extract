@@ -7,56 +7,57 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/mdw"
+	"github.com/adrianliechti/go-extract/internal/mdw"
+	"github.com/adrianliechti/go-extract/internal/ooxml/chart"
 	"github.com/adrianliechti/go-extract/internal/ooxml/media"
 	"github.com/adrianliechti/go-extract/internal/ooxml/model"
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
 	"github.com/adrianliechti/go-extract/internal/ooxml/props"
 )
 
-// maxColumns bounds how wide a rendered sheet may get. Spreadsheets can
-// declare enormous sparse ranges; beyond this the table stops being useful.
-const maxColumns = 512
+// XFD is the last legal column. Bounds are applied to actual cell
+// references, never to an untrusted worksheet dimension or span.
+const maxColumns = 16384
 
 // Convert renders a workbook as Markdown.
 func Convert(pkg *opc.Package, mainPart string, opts model.Options) (*model.Document, error) {
 	doc := &model.Document{Format: model.FormatXlsx}
 	doc.Title = props.Title(pkg)
 
+	var wb xmlWorkbook
+	if err := pkg.UnmarshalPart(mainPart, &wb); err != nil {
+		return nil, err
+	}
 	shared := loadSharedStrings(pkg, mainPart)
 	styles := loadStyles(pkg, mainPart)
-	styles.date1904 = uses1904(pkg, mainPart)
-	sheets := loadSheets(pkg, mainPart, opts.IncludeHidden)
+	styles.date1904 = wb.Pr.Date1904 == "1" || strings.EqualFold(wb.Pr.Date1904, "true")
+	sheets := wb.sheets(pkg, mainPart, opts.IncludeHidden)
+	charts := make(chart.Cache)
 	images := media.NewCollector(pkg, opts)
 	w := mdw.New()
 
 	for _, sh := range sheets {
 		doc.SheetNames = append(doc.SheetNames, sh.Name)
 
-		rows := readSheet(pkg, sh.Part, shared, styles, w)
-		// The sheet name is document content, not decoration: it often carries
-		// the only description of what the table holds. It is emitted even for
-		// a single-sheet workbook.
-		w.Heading(2, mdw.EscapeText(sh.Name, mdw.Heading))
-		if len(rows) > 0 {
-			w.Table(rows)
+		var sheet xmlSheet
+		if err := pkg.UnmarshalPart(sh.Part, &sheet); err != nil {
+			return nil, err
 		}
-
+		w.Heading(2, mdw.EscapeText(sh.Name, mdw.Heading))
+		rels := pkg.Rels(sh.Part)
+		sheet.writeTable(w, rels, shared, styles, opts.IncludeHidden)
 		if err := w.Err(); err != nil {
 			return nil, err
 		}
-
-		// Images anchored to this sheet follow its table.
-		if !opts.SkipImages {
-			for _, img := range sheetImages(pkg, sh.Part, images) {
-				w.Image(img.alt, images.Link(img.name))
-			}
+		chartOnly := len(sheet.Drawings) > 0 && !sheet.hasValues()
+		for _, drawing := range sheet.Drawings {
+			renderDrawing(w, pkg, rels[drawing.ID], images, opts, charts, chartOnly)
+		}
+		if err := w.Err(); err != nil {
+			return nil, err
 		}
 	}
 
-	if err := w.Err(); err != nil {
-		return nil, err
-	}
 	doc.Markdown = w.String()
 	doc.Images = images.Images()
 	return doc, nil
@@ -81,13 +82,8 @@ type xmlWorkbook struct {
 	} `xml:"sheets>sheet"`
 }
 
-// loadSheets returns the selected sheets in workbook order, which is the order
-// users see in Excel. Hidden sheets are omitted unless explicitly requested.
-func loadSheets(pkg *opc.Package, mainPart string, includeHidden bool) []sheetRef {
-	var wb xmlWorkbook
-	if err := pkg.UnmarshalPart(mainPart, &wb); err != nil {
-		return nil
-	}
+// sheets returns the selected worksheets and chart sheets in workbook order.
+func (wb *xmlWorkbook) sheets(pkg *opc.Package, mainPart string, includeHidden bool) []sheetRef {
 	rels := pkg.Rels(mainPart)
 
 	var out []sheetRef
@@ -97,7 +93,7 @@ func loadSheets(pkg *opc.Package, mainPart string, includeHidden bool) []sheetRe
 			continue
 		}
 		rel, ok := rels[s.ID]
-		if !ok || rel.Type != opc.RelWorksheet {
+		if !ok || (rel.Type != opc.RelWorksheet && rel.Type != opc.RelChartsheet) {
 			continue
 		}
 		part := rel.ResolvePart()
@@ -145,9 +141,18 @@ func loadSharedStrings(pkg *opc.Package, mainPart string) []string {
 // ── worksheet ────────────────────────────────────────────────────────
 
 type xmlSheet struct {
+	Drawings []struct {
+		ID string `xml:"id,attr"`
+	} `xml:"drawing"`
+	Columns []struct {
+		Min    int    `xml:"min,attr"`
+		Max    int    `xml:"max,attr"`
+		Hidden string `xml:"hidden,attr"`
+	} `xml:"cols>col"`
 	Rows []struct {
-		R     string `xml:"r,attr"`
-		Cells []struct {
+		R      string `xml:"r,attr"`
+		Hidden string `xml:"hidden,attr"`
+		Cells  []struct {
 			R string `xml:"r,attr"`
 			T string `xml:"t,attr"`
 			S string `xml:"s,attr"`
@@ -178,14 +183,48 @@ type sheetHyperlink struct {
 	display string
 }
 
-// readSheet renders a worksheet into a dense rectangular grid, filling gaps
-// left by sparse cell references.
-func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyles, w *mdw.Writer) [][]string {
-	var sh xmlSheet
-	if err := pkg.UnmarshalPart(part, &sh); err != nil {
+func hidden(s string) bool { return s == "1" || strings.EqualFold(s, "true") }
+
+// hiddenColumns folds overlapping ranges in linear time, bounded by the
+// worksheet format even if a producer declares a much larger range.
+func (sh *xmlSheet) hiddenColumns(includeHidden bool) []int {
+	if includeHidden {
 		return nil
 	}
+	var cols []int
+	for _, c := range sh.Columns {
+		if !hidden(c.Hidden) || c.Min < 1 || c.Min > maxColumns || c.Max < c.Min {
+			continue
+		}
+		if cols == nil {
+			cols = make([]int, maxColumns+1)
+		}
+		cols[c.Min-1]++
+		cols[min(maxColumns, c.Max)]--
+	}
+	for i := 1; i < len(cols); i++ {
+		cols[i] += cols[i-1]
+	}
+	return cols
+}
 
+// Some chart sheets contain empty rows and styled cells. Count hidden
+// values too, to avoid reintroducing them through the chart cache.
+func (sh *xmlSheet) hasValues() bool {
+	for _, row := range sh.Rows {
+		for _, c := range row.Cells {
+			if c.V != "" || c.F != "" || c.IS.T != "" || len(c.IS.Runs) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeTable keeps the grid sparse through merge resolution and expands
+// just one visible row at a time when writing Markdown.
+func (sh *xmlSheet) writeTable(w *mdw.Writer, rels opc.Relationships, shared []string, styles *cellStyles, includeHidden bool) {
+	hiddenCols := sh.hiddenColumns(includeHidden)
 	type placed struct {
 		col int
 		val string
@@ -196,8 +235,8 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 	}
 	var grid []placedRow
 	var contentBytes uint64
-	maxCol := 0
-	links := resolveHyperlinks(pkg.Rels(part), sh.Hyperlinks)
+	minCol, maxCol := maxColumns, 0
+	links := resolveHyperlinks(rels, sh.Hyperlinks)
 	nextRow := 1
 
 	for _, row := range sh.Rows {
@@ -206,17 +245,25 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 			rowNum = n
 		}
 		nextRow = rowNum + 1
+		if !includeHidden && hidden(row.Hidden) {
+			continue
+		}
 
 		var cells []placed
 		next := 0
 		for _, c := range row.Cells {
 			col := next
 			if c.R != "" {
-				if n, ok := columnIndex(c.R); ok {
-					col = n
+				n, ok := columnIndex(c.R)
+				if !ok {
+					continue
 				}
+				col = n
 			}
 			next = col + 1
+			if col >= maxColumns || (hiddenCols != nil && hiddenCols[col] > 0) {
+				continue
+			}
 
 			var v string
 			switch c.T {
@@ -237,8 +284,8 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 				} else if strings.TrimSpace(c.V) == "0" {
 					v = "FALSE"
 				}
-			case "e":
-				v = c.V // error value, e.g. #DIV/0!
+			case "e", "str", "d":
+				v = c.V // errors, text and ISO 8601 dates are already formatted.
 			default:
 				// Numbers and cached formula results arrive as plain text.
 				// The number format decides whether that text is a quantity,
@@ -250,11 +297,16 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 			if v == "" && linked {
 				v = link.display
 			}
-			if v == "" {
+			if v == "" && c.V == "" && c.F != "" && c.T != "str" {
+				// Preserve a formula when there is no cached result. Never
+				// evaluate it or open a referenced workbook.
+				v = "=" + strings.TrimPrefix(c.F, "=")
+			}
+			if strings.TrimSpace(v) == "" {
 				continue
 			}
 			if !w.Admit(contentBytes + uint64(len(v))) {
-				return nil
+				return
 			}
 			v = styles.format(c.S, mdw.EscapeCell(v))
 			if linked && link.target != "" {
@@ -262,60 +314,40 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 			}
 			contentBytes += uint64(len(v))
 			if !w.Admit(contentBytes) {
-				return nil
+				return
 			}
 			cells = append(cells, placed{col: col, val: v})
-			if col+1 > maxCol {
-				maxCol = col + 1
-			}
+			minCol = min(minCol, col)
+			maxCol = max(maxCol, col+1)
 		}
-		grid = append(grid, placedRow{row: rowNum, cells: cells})
-	}
-
-	if maxCol == 0 {
-		return nil
-	}
-	if maxCol > maxColumns {
-		maxCol = maxColumns
-	}
-
-	// A sheet whose data starts away from column A would otherwise render with
-	// empty leading columns, so the table spans only the populated bounding
-	// box (ECMA-376 leaves the used range implicit).
-	minCol := maxCol
-	for _, row := range grid {
-		for _, c := range row.cells {
-			if c.col < minCol {
-				minCol = c.col
-			}
+		if len(cells) > 0 {
+			grid = append(grid, placedRow{row: rowNum, cells: cells})
 		}
 	}
-	if minCol >= maxCol {
-		minCol = 0
+
+	if len(grid) == 0 {
+		return
 	}
 	width := maxCol - minCol
-	if width <= 0 {
-		return nil
+	visible := func(col int) int { return col - minCol }
+	if hiddenCols != nil {
+		// Reuse the completed range scan as a source-to-visible index map.
+		width = 0
+		for col := minCol; col < maxCol; col++ {
+			if hiddenCols[col] == 0 {
+				hiddenCols[col] = width
+				width++
+			}
+		}
+		visible = func(col int) int { return hiddenCols[col] }
+	}
+	if !w.AdmitTable(len(grid)+1, width) {
+		return
 	}
 
-	if !w.AdmitTable(len(grid)+1, width) {
-		return nil
-	}
-	rows := make([][]string, len(grid))
-	for index, placedRow := range grid {
-		row := make([]string, width)
-		for _, c := range placedRow.cells {
-			col := c.col - minCol
-			if col < 0 || col >= width {
-				continue
-			}
-			row[col] = c.val
-		}
-		rows[index] = row
-	}
 	if len(sh.Merges) > 0 {
-		// Visit sparse coordinates in row order for the merge sweep, while
-		// retaining the authored row order in the resulting Markdown.
+		// Sweep in source coordinate order. Apply hidden-column compaction
+		// afterwards so that merge continuations stay in their real cells.
 		continuation := newMergeCoverage(sh.Merges, minCol, maxCol)
 		order := make([]int, len(grid))
 		for i := range order {
@@ -323,16 +355,33 @@ func readSheet(pkg *opc.Package, part string, shared []string, styles *cellStyle
 		}
 		sort.SliceStable(order, func(i, j int) bool { return grid[order[i]].row < grid[order[j]].row })
 		for _, index := range order {
-			continuation.advance(grid[index].row)
-			for col, count := range continuation.counts {
-				if count > 0 {
-					rows[index][col] = ""
+			r := &grid[index]
+			continuation.advance(r.row)
+			kept := r.cells[:0]
+			for _, c := range r.cells {
+				if continuation.counts[c.col-minCol] == 0 {
+					kept = append(kept, c)
 				}
 			}
+			r.cells = kept
 		}
 	}
 
-	return trimEmpty(rows)
+	w.TableRows(len(grid), width, func(yield func([]string) bool) {
+		row := make([]string, width)
+		for _, r := range grid {
+			if len(r.cells) == 0 {
+				continue
+			}
+			clear(row)
+			for _, c := range r.cells {
+				row[visible(c.col)] = c.val
+			}
+			if !yield(row) {
+				return
+			}
+		}
+	})
 }
 
 // resolveHyperlinks maps the first cell of each worksheet hyperlink to a
@@ -424,41 +473,6 @@ func parseCellRef(ref string) (col, row int, ok bool) {
 	return n + 1, r, true
 }
 
-// trimEmpty removes leading and trailing all-empty rows, which spreadsheets
-// accumulate as formatting artefacts.
-func trimEmpty(rows [][]string) [][]string {
-	isEmpty := func(r []string) bool {
-		for _, c := range r {
-			if strings.TrimSpace(c) != "" {
-				return false
-			}
-		}
-		return true
-	}
-	start, end := 0, len(rows)
-	for start < end && isEmpty(rows[start]) {
-		start++
-	}
-	for end > start && isEmpty(rows[end-1]) {
-		end--
-	}
-	if start >= end {
-		return nil
-	}
-	rows = rows[start:end]
-
-	// Blank interior rows are spacing, not content; dropping them keeps the
-	// table compact. The header row is always kept.
-	out := make([][]string, 0, len(rows))
-	for i, r := range rows {
-		if i > 0 && isEmpty(r) {
-			continue
-		}
-		out = append(out, r)
-	}
-	return out
-}
-
 // columnIndex converts a cell reference such as "BC12" to a zero-based column
 // index.
 func columnIndex(ref string) (int, bool) {
@@ -488,18 +502,4 @@ func columnIndex(ref string) (int, bool) {
 		return 0, false
 	}
 	return n - 1, true
-}
-
-// uses1904 reports whether the workbook uses the 1904 date system, which
-// shifts every date serial by four years and a day.
-func uses1904(pkg *opc.Package, mainPart string) bool {
-	var wb xmlWorkbook
-	if err := pkg.UnmarshalPart(mainPart, &wb); err != nil {
-		return false
-	}
-	switch strings.ToLower(wb.Pr.Date1904) {
-	case "1", "true":
-		return true
-	}
-	return false
 }

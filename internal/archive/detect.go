@@ -23,7 +23,7 @@ func Detect(data []byte) Format {
 			return FormatGZIP
 		}
 	}
-	if hasZIPMagic(data) {
+	if HasZIPMagic(data) {
 		return FormatZIP
 	}
 	if isTAR(data) {
@@ -41,7 +41,8 @@ func DetectFile(filePath string) (Format, error) {
 	return Detect(data), nil
 }
 
-func hasZIPMagic(data []byte) bool {
+// HasZIPMagic cheaply rules out non-ZIP inputs during format detection.
+func HasZIPMagic(data []byte) bool {
 	return bytes.HasPrefix(data, zipLocalMagic) ||
 		bytes.HasPrefix(data, zipEmptyMagic) ||
 		bytes.HasPrefix(data, zipSpannedMagic)

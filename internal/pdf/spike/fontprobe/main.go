@@ -1,9 +1,4 @@
-// Command fontprobe enumerates every embedded font program in the fixture
-// corpus and reports the sfnt/CFF features a replacement for ttf-parser must
-// support: cmap subtable (platformID, encodingID, format) combinations, post
-// table versions, and bare-CFF (FontFile3) prevalence.
-//
-// Throwaway: its output scopes internal/pdf/font, then it gets deleted.
+// Command fontprobe reports embedded font and cmap features in the PDF fixtures.
 package main
 
 import (
@@ -16,9 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 type cmapKey struct{ pid, eid, format uint16 }
@@ -77,81 +70,32 @@ func report(title string, lines []string) {
 }
 
 func scan(path string) {
-	defer func() { recover() }()
-
 	data, err := os.ReadFile(path)
 	if err != nil {
+		failures[err.Error()]++
 		return
 	}
-	conf := model.NewStatelessConfiguration()
-	conf.ValidationMode = model.ValidationRelaxed
-	if strings.Contains(path, "secret123") {
-		conf.UserPW = "secret123"
+	var password string
+	if filepath.Base(path) == "encrypted-secret123.pdf" {
+		password = "secret123"
 	}
-	ctx, err := pdfcpu.Read(context.Background(), bytes.NewReader(data), conf)
+	f, err := reader.Open(context.Background(), data, password)
 	if err != nil {
+		failures[err.Error()]++
 		return
 	}
-	xt := ctx.XRefTable
-	if err := xt.EnsurePageCount(); err != nil {
-		return
-	}
-
 	seen := map[string]bool{}
-	for i := 1; i <= xt.PageCount; i++ {
-		d, _, _, err := xt.PageDict(context.Background(), i, false)
-		if err != nil || d == nil {
-			continue
-		}
-		res, _ := xt.DereferenceDict(d["Resources"])
-		if res == nil {
-			continue
-		}
-		fonts, _ := xt.DereferenceDict(res["Font"])
-		for _, fv := range fonts {
-			fd, _ := xt.DereferenceDict(fv)
-			if fd == nil {
-				continue
-			}
-			for _, desc := range descriptors(xt, fd) {
-				for _, key := range []string{"FontFile", "FontFile2", "FontFile3"} {
-					sd, _, err := xt.DereferenceStreamDict(desc[key])
-					if err != nil || sd == nil {
-						continue
-					}
-					if err := sd.Decode(); err != nil || len(sd.Content) == 0 {
-						continue
-					}
-					// Dedupe identical programs shared across pages.
-					sig := fmt.Sprintf("%s:%d:%x", key, len(sd.Content), sd.Content[:min(16, len(sd.Content))])
-					if seen[sig] {
-						continue
-					}
+	for _, p := range f.Pages {
+		for _, ref := range f.Dict(p.Resources["Font"]) {
+			for key, program := range f.FontPrograms(f.Dict(ref)) {
+				sig := fmt.Sprintf("%s:%d:%x", key, len(program), program[:min(16, len(program))])
+				if !seen[sig] {
 					seen[sig] = true
-					inspect(key, sd.Content)
+					inspect(key, program)
 				}
 			}
 		}
 	}
-}
-
-func descriptors(xt *model.XRefTable, font types.Dict) []types.Dict {
-	var out []types.Dict
-	if fd, _ := xt.DereferenceDict(font["FontDescriptor"]); fd != nil {
-		out = append(out, fd)
-	}
-	if arr, _ := xt.DereferenceArray(font["DescendantFonts"]); arr != nil {
-		for _, e := range arr {
-			df, _ := xt.DereferenceDict(e)
-			if df == nil {
-				continue
-			}
-			if fd, _ := xt.DereferenceDict(df["FontDescriptor"]); fd != nil {
-				out = append(out, fd)
-			}
-		}
-	}
-	return out
 }
 
 func inspect(key string, b []byte) {
@@ -234,11 +178,4 @@ func parseCmap(c []byte) {
 		}
 		cmapHits[cmapKey{pid, eid, binary.BigEndian.Uint16(c[off:])}]++
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

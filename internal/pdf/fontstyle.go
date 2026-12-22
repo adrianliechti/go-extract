@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/adrianliechti/go-extract/internal/pdf/font"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -58,8 +59,6 @@ func isInvisibleFormat(r rune) bool {
 	case 0x00AD, // soft hyphen
 		0x200B, // zero-width space
 		0xFEFF, // BOM / zero-width no-break space
-		0x200C, // ZWNJ
-		0x200D, // ZWJ
 		0x2060: // word joiner
 		return true
 	}
@@ -215,21 +214,25 @@ func reverseRunes(rs []rune) string {
 	return string(out)
 }
 
-// decodeTextString decodes a PDF text string (ActualText and friends), which is
-// UTF-16BE when it carries a BOM and PDFDocEncoding otherwise.
+// decodeTextString decodes BOM-marked Unicode or PDFDocEncoding strings.
 func decodeTextString(b []byte) string {
 	if len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
-		var sb strings.Builder
-		for i := 2; i+1 < len(b); i += 2 {
-			sb.WriteRune(rune(uint16(b[i])<<8 | uint16(b[i+1])))
+		return utf16BEString(b[2:])
+	}
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		return string(b[3:])
+	}
+	encoding, _ := font.BaseEncoding("PDFDocEncoding")
+	var text strings.Builder
+	text.Grow(len(b))
+	for _, code := range b {
+		if code >= 0x20 && code <= 0x7e {
+			text.WriteByte(code)
+		} else if s, ok := font.GlyphNameToString(encoding[code]); ok {
+			text.WriteString(s)
+		} else {
+			text.WriteRune(rune(code))
 		}
-		return sb.String()
 	}
-	// PDFDocEncoding matches Latin-1 across the range that matters here.
-	var sb strings.Builder
-	sb.Grow(len(b))
-	for _, c := range b {
-		sb.WriteRune(rune(c))
-	}
-	return sb.String()
+	return text.String()
 }

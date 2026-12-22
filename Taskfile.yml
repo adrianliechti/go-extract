@@ -9,7 +9,7 @@ vars:
   # location; override CORPUS to reuse an existing checkout.
   CORPUS: '{{.CORPUS | default "internal/pdf/testdata/external/test_documents"}}'
   TTF_PARSER_VERSION: '0.25.1'
-  CORPUS_XBERG_REV: 'a0cf3cbef274277e0079f1ef66fc4dc77a5684bc'
+  CORPUS_XBERG_REV: 'e8bea3ab059b03314703d8c0440df3f793726e16'
   CORPUS_PYPDF_REV: '818dc013ad1f537198e9fcfae8a6b0dffe25ffa3'
   CORPUS_CAMELOT_REV: '7779eecfdab7a85ba12ec3d1285b305c7e327e3a'
   CORPUS_MARKITDOWN_REV: '9dc0d6579b8739c9d0671ff205e071e3053c7df1'
@@ -60,11 +60,11 @@ tasks:
       - go test ./internal/ooxml -run EndToEnd -count=1 {{.CLI_ARGS}}
 
   test-corpus:
-    desc: Run OOXML and email tests against the complete external corpus
+    desc: Check all built-in formats against the external corpus
     env:
       GO_EXTRACT_CORPUS: '{{.CORPUS}}'
     cmds:
-      - go test ./internal/ooxml ./internal/msg {{.CLI_ARGS}}
+      - go test . ./internal/ooxml ./internal/msg -count=1 {{.CLI_ARGS}}
 
   test-race:
     desc: Run all tests with the race detector
@@ -160,22 +160,22 @@ tasks:
   score:
     desc: Score OOXML output against corpus ground truth
     cmds:
-      - ./scripts/score-ooxml.sh {{.CORPUS}} {{.CLI_ARGS}}
+      - ./scripts/score-ooxml.sh "{{.CORPUS}}" {{.CLI_ARGS}}
 
   score-docx:
     desc: Score only Word documents
     cmds:
-      - ./scripts/score-ooxml.sh {{.CORPUS}} docx
+      - ./scripts/score-ooxml.sh "{{.CORPUS}}" docx
 
   score-xlsx:
     desc: Score only spreadsheets
     cmds:
-      - ./scripts/score-ooxml.sh {{.CORPUS}} xlsx
+      - ./scripts/score-ooxml.sh "{{.CORPUS}}" xlsx
 
   score-pptx:
     desc: Score only presentations
     cmds:
-      - ./scripts/score-ooxml.sh {{.CORPUS}} pptx
+      - ./scripts/score-ooxml.sh "{{.CORPUS}}" pptx
 
   corpus-fetch:
     desc: Fetch every pinned external PDF/layout corpus (several GB, gitignored)
@@ -212,12 +212,17 @@ tasks:
       - task: corpus-synthetic-tables
 
   corpus-xberg:
-    desc: 'Fetch xberg-io/test_documents (379 PDFs, ~1.2 GB, needs git-lfs)'
+    desc: 'Fetch the cross-format corpus and verify its manifest (about 730 MiB, Python 3 and curl)'
     status:
       - test "$(git -C internal/pdf/testdata/external/test_documents rev-parse HEAD 2>/dev/null)" = "{{.CORPUS_XBERG_REV}}"
+      - test "$(cat internal/pdf/testdata/external/test_documents/.git/corpus-ready 2>/dev/null)" = "{{.CORPUS_XBERG_REV}}"
       - grep -aqm1 '^%PDF-' internal/pdf/testdata/external/test_documents/pdf/embedded_images_tables.pdf
     cmds:
       - ./scripts/fetch-corpus.sh https://github.com/xberg-io/test_documents.git internal/pdf/testdata/external/test_documents {{.CORPUS_XBERG_REV}}
+      - |
+        cd internal/pdf/testdata/external/test_documents
+        python3 scripts/fetch_corpus.py
+        echo '{{.CORPUS_XBERG_REV}}' > .git/corpus-ready
 
   corpus-pypdf:
     desc: 'Fetch py-pdf/sample-files (34 PDFs, ~26 MB)'

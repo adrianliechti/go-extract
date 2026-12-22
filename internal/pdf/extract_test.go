@@ -21,8 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 const itemsGoldenDir = "testdata/golden/items"
@@ -43,9 +42,9 @@ func TestClipAndNormalizePage(t *testing.T) {
 			{X1: 50, Y1: 100, X2: 50, Y2: 500, Page: 1},
 		},
 	}
-	attrs := &model.InheritedPageAttrs{
-		MediaBox: types.NewRectangle(0, 0, 500, 500),
-		CropBox:  types.NewRectangle(100, 200, 300, 400),
+	attrs := &reader.Page{
+		MediaBox: &[4]float32{0, 0, 500, 500},
+		CropBox:  &[4]float32{100, 200, 300, 400},
 	}
 
 	clipAndNormalizePage(&page, attrs)

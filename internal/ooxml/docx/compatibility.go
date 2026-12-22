@@ -117,6 +117,11 @@ func understoodNamespace(namespace string) bool {
 		"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
 		"http://schemas.openxmlformats.org/drawingml/2006/picture",
 		"http://purl.oclc.org/ooxml/drawingml/picture",
+		"http://schemas.openxmlformats.org/drawingml/2006/chart",
+		"http://purl.oclc.org/ooxml/drawingml/chart",
+		"http://schemas.microsoft.com/office/drawing/2014/chartex",
+		"http://schemas.microsoft.com/office/drawing/2015/9/8/chartex",
+		"http://schemas.microsoft.com/office/drawing/2015/10/21/chartex",
 		"http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
 		"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
 		"urn:schemas-microsoft-com:vml":

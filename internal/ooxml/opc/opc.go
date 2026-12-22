@@ -12,14 +12,18 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"strings"
+
+	"github.com/adrianliechti/go-extract/internal/archive"
+	"github.com/adrianliechti/go-extract/internal/model"
 )
 
 // Errors returned by this package.
 var (
 	ErrNotOOXML      = errors.New("opc: not an OOXML package")
 	ErrPartNotFound  = errors.New("opc: part not found")
-	ErrResourceLimit = errors.New("opc: resource limit exceeded")
+	ErrResourceLimit = model.ErrResourceLimit
 )
 
 // Default resource limits follow the reference viewer's standard OOXML
@@ -66,8 +70,13 @@ const (
 	RelImage          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
 	RelDrawing        = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"
 	RelHyperlink      = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+	RelFootnotes      = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+	RelEndnotes       = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
+	RelChartEx        = "http://schemas.microsoft.com/office/2014/relationships/chartEx"
+	RelChart          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
 	RelStyles         = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
 	RelNumbering      = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+	RelChartsheet     = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet"
 	RelWorksheet      = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
 	RelSharedStrings  = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
 	RelSlide          = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
@@ -105,6 +114,7 @@ type Relationship struct {
 	// SourcePart is the part whose _rels file declared this relationship,
 	// needed to resolve Target, which is relative to that part's directory.
 	SourcePart string
+	order      int
 }
 
 // Relationships is a set of relationships keyed by ID.
@@ -118,6 +128,12 @@ func (r Relationships) ByType(relType string) []Relationship {
 			out = append(out, rel)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].order == out[j].order {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].order < out[j].order
+	})
 	return out
 }
 
@@ -128,15 +144,24 @@ func Open(data []byte) (*Package, error) {
 
 // OpenWithLimits reads an OOXML package using the supplied resource policy.
 func OpenWithLimits(data []byte, limits Limits) (*Package, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	limits = limits.resolved()
+	zr, err := archive.OpenZIP(data, limits.MaxArchiveEntries)
 	if err != nil {
+		if errors.Is(err, ErrResourceLimit) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %v", ErrNotOOXML, err)
 	}
+
+	return OpenReader(zr, limits)
+}
+
+// OpenReader validates an already indexed ZIP with the Office limits.
+func OpenReader(zr *zip.Reader, limits Limits) (*Package, error) {
 	limits = limits.resolved()
 	if uint64(len(zr.File)) > limits.MaxArchiveEntries {
 		return nil, fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, limits.MaxArchiveEntries)
 	}
-
 	p := &Package{
 		zr:             zr,
 		files:          make(map[string]*zip.File, len(zr.File)),
@@ -171,6 +196,12 @@ func OpenWithLimits(data []byte, limits Limits) (*Package, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+// IsContentTypes checks a ZIP entry name using the same equivalence rules
+// as the part lookup, including case and escaped unreserved characters.
+func IsContentTypes(name string) bool {
+	return name == "[Content_Types].xml" || strings.Contains(name, "[") && normalize(name) == "[content_types].xml"
 }
 
 // normalize computes the package lookup key. OPC part identity is ASCII
@@ -367,13 +398,14 @@ func (p *Package) Rels(part string) Relationships {
 	if p.Has(relsPart) {
 		var x xmlRels
 		if err := p.UnmarshalPart(relsPart, &x); err == nil {
-			for _, r := range x.Rels {
+			for i, r := range x.Rels {
 				out[r.ID] = Relationship{
 					ID:         r.ID,
 					Type:       relationshipType(r.Type),
 					Target:     r.Target,
 					External:   strings.EqualFold(r.TargetMode, "External"),
 					SourcePart: key,
+					order:      i,
 				}
 			}
 		}

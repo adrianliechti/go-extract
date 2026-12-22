@@ -146,6 +146,9 @@ func TestSyntheticPptxVisibilityBulletsNotesAndMedia(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(withHidden.Markdown, "Hidden shape text") {
+		t.Fatalf("IncludeHidden omitted hidden shape: %s", withHidden.Markdown)
+	}
 	if withHidden.SlideCount != 2 || !strings.Contains(withHidden.Markdown, "Appendix secret") {
 		t.Fatalf("IncludeHidden did not include hidden slide: count=%d\n%s", withHidden.SlideCount, withHidden.Markdown)
 	}

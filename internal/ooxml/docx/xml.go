@@ -123,6 +123,7 @@ type runProps struct {
 	Italic    *onOff  `xml:"i"`
 	Underline *val    `xml:"u"`
 	Strike    *onOff  `xml:"strike"`
+	Vanish    *onOff  `xml:"vanish"`
 	VertAlign *val    `xml:"vertAlign"`
 	Style     *val    `xml:"rStyle"`
 	RFonts    *rFonts `xml:"rFonts"`
@@ -181,22 +182,8 @@ func (c *tableCell) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 				return true, err
 			}
 			c.TcPr = &pr
-		case "p":
-			var p paragraph
-			if err := d.DecodeElement(&p, &t); err != nil {
-				return true, err
-			}
-			c.Blocks = append(c.Blocks, block{Para: &p})
-		case "tbl":
-			var tbl table
-			if err := d.DecodeElement(&tbl, &t); err != nil {
-				return true, err
-			}
-			c.Blocks = append(c.Blocks, block{Table: &tbl})
 		default:
-			// Match the previous struct decoder's treatment of unknown
-			// children; only direct cell blocks belong to this sequence.
-			return true, d.Skip()
+			return decodeBlock(d, t, &c.Blocks)
 		}
 		return true, nil
 	})

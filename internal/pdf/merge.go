@@ -1,8 +1,9 @@
 package pdf
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -23,38 +24,29 @@ func mergeTextItems(items []TextItem) []TextItem {
 
 	groups := groupItemsByBaseline(items)
 
-	type orderedGroup struct {
-		page          uint32
-		y             float32
-		items         []*TextItem
-		preserveOrder bool
-	}
-	ordered := make([]orderedGroup, 0, len(groups))
-
-	for _, g := range groups {
-		rtl := isRTLText(g.items)
-		// Some content streams backtrack to overlay fragments; sorting those
-		// by x would scramble text the stream deliberately interleaved.
-		preserve := !rtl && shouldPreserveStreamOrder(g.items)
-		switch {
-		case rtl:
-			sort.SliceStable(g.items, func(i, j int) bool { return g.items[i].X > g.items[j].X })
-		case !preserve:
-			sort.SliceStable(g.items, func(i, j int) bool { return g.items[i].X < g.items[j].X })
+	slices.SortStableFunc(groups, func(a, b lineGroup) int {
+		if a.page != b.page {
+			return cmp.Compare(a.page, b.page)
 		}
-		ordered = append(ordered, orderedGroup{g.page, g.y, g.items, preserve})
-	}
-
-	sort.SliceStable(ordered, func(i, j int) bool {
-		if ordered[i].page != ordered[j].page {
-			return ordered[i].page < ordered[j].page
-		}
-		return ordered[i].y > ordered[j].y
+		return cmp.Compare(b.y, a.y)
 	})
 
-	var merged []TextItem
-	for _, g := range ordered {
-		merged = append(merged, mergeLine(g.items, g.preserveOrder)...)
+	merged := make([]TextItem, 0, len(groups))
+	for _, g := range groups {
+		preserve := false
+		if len(g.items) > 1 {
+			// Some content streams backtrack to overlay fragments. Sorting
+			// those by x scrambles deliberately interleaved text.
+			switch {
+			case isRTLText(g.items):
+				slices.SortStableFunc(g.items, func(a, b *TextItem) int { return cmp.Compare(b.X, a.X) })
+			case shouldPreserveStreamOrder(g.items):
+				preserve = true
+			default:
+				slices.SortStableFunc(g.items, compareItemX)
+			}
+		}
+		merged = appendMergedLine(merged, g.items, preserve)
 	}
 	return merged
 }
@@ -69,31 +61,57 @@ type lineGroup struct {
 // This is the merge stage's own coarse grouping; the layout stage groups lines
 // again later with a tighter tolerance and reading-order rules.
 func groupItemsByBaseline(items []TextItem) []lineGroup {
+	// A short linear scan is cheaper on ordinary pages. On tall pages,
+	// index half-tolerance bands. Each can hold only one distinct anchor,
+	// and the earliest matching anchor still wins across adjacent bands.
+	type band struct {
+		page uint32
+		row  float64
+	}
+	bucket := func(y float32) float64 { return math.Floor(2 * float64(y) / float64(yTolerance)) }
+	var index map[band]int
 	var groups []lineGroup
 	for i := range items {
 		it := &items[i]
-		placed := false
-		for g := range groups {
-			if groups[g].page == it.Page && absF32(it.Y-groups[g].y) < yTolerance {
-				groups[g].items = append(groups[g].items, it)
-				placed = true
-				break
+		match := len(groups)
+		if index == nil {
+			for g := range groups {
+				if groups[g].page == it.Page && absF32(it.Y-groups[g].y) < yTolerance {
+					match = g
+					break
+				}
+			}
+		} else {
+			row := bucket(it.Y)
+			for delta := -2; delta <= 2; delta++ {
+				if g, ok := index[band{it.Page, row + float64(delta)}]; ok && g < match && absF32(it.Y-groups[g].y) < yTolerance {
+					match = g
+				}
 			}
 		}
-		if !placed {
-			groups = append(groups, lineGroup{page: it.Page, y: it.Y, items: []*TextItem{it}})
+		if match == len(groups) {
+			groups = append(groups, lineGroup{page: it.Page, y: it.Y})
+			if index != nil {
+				index[band{it.Page, bucket(it.Y)}] = match
+			} else if len(groups) == 64 {
+				index = make(map[band]int, len(groups))
+				for g, line := range groups {
+					index[band{line.page, bucket(line.y)}] = g
+				}
+			}
 		}
+		groups[match].items = append(groups[match].items, it)
 	}
 	return groups
 }
 
-// mergeLine concatenates mergeable runs within one ordered line group.
-func mergeLine(group []*TextItem, preserveOrder bool) []TextItem {
-	var out []TextItem
+// appendMergedLine concatenates mergeable runs within one ordered line group.
+func appendMergedLine(out []TextItem, group []*TextItem, preserveOrder bool) []TextItem {
 
 	for i := 0; i < len(group); {
 		first := group[i]
 		text := first.Text
+		var joined strings.Builder
 		endX := first.X + effectiveMergeWidth(first)
 
 		// Display type set with tracking needs a run-local space floor; the
@@ -107,7 +125,7 @@ func mergeLine(group []*TextItem, preserveOrder bool) []TextItem {
 		for ; j < len(group); j++ {
 			next := group[j]
 
-			if absF32(next.FontSize-first.FontSize) > first.FontSize*0.20 {
+			if next.Type != first.Type || first.Type.Kind != KindText || absF32(next.FontSize-first.FontSize) > first.FontSize*0.20 {
 				break
 			}
 			// Never merge across a style boundary: the merged item carries
@@ -140,10 +158,15 @@ func mergeLine(group []*TextItem, preserveOrder bool) []TextItem {
 				isStandaloneBullet(text) &&
 				strings.TrimSpace(next.Text) != ""
 
-			if needsBulletSpace || gap > threshold {
-				text += " "
+			if j == i+1 {
+				joined.Grow(len(text) + 1 + len(next.Text))
+				joined.WriteString(text)
 			}
-			text += next.Text
+			if needsBulletSpace || gap > threshold {
+				joined.WriteByte(' ')
+			}
+			joined.WriteString(next.Text)
+			text = joined.String()
 
 			nextEnd := next.X + effectiveMergeWidth(next)
 			if preserveOrder {
@@ -153,24 +176,10 @@ func mergeLine(group []*TextItem, preserveOrder bool) []TextItem {
 			}
 		}
 
-		out = append(out, TextItem{
-			Text:        text,
-			X:           first.X,
-			Y:           first.Y,
-			Width:       endX - first.X,
-			Height:      first.Height,
-			Font:        first.Font,
-			baseFont:    first.baseFont,
-			FontSize:    first.FontSize,
-			Page:        first.Page,
-			IsBold:      first.IsBold,
-			IsItalic:    first.IsItalic,
-			IsUnderline: first.IsUnderline,
-			IsStrikeout: first.IsStrikeout,
-			Type:        first.Type,
-			MCID:        first.MCID,
-		})
-
+		item := *first
+		item.Text = text
+		item.Width = endX - first.X
+		out = append(out, item)
 		i = j
 	}
 	return out
@@ -281,6 +290,8 @@ func isRTLText(items []*TextItem) bool {
 	return rtl > 0 && rtl > ltr
 }
 
+func compareItemX(a, b *TextItem) int { return cmp.Compare(a.X, b.X) }
+
 // shouldPreserveStreamOrder reports a line whose content stream deliberately
 // backtracks to overlay fragments, where sorting by x would scramble the text.
 //
@@ -311,7 +322,7 @@ func shouldPreserveStreamOrder(group []*TextItem) bool {
 			break
 		}
 	}
-	if !tagged {
+	if !tagged || slices.IsSortedFunc(group, compareItemX) {
 		return false
 	}
 
@@ -346,9 +357,8 @@ func shouldPreserveStreamOrder(group []*TextItem) bool {
 		return false
 	}
 
-	byX := make([]*TextItem, len(group))
-	copy(byX, group)
-	sort.SliceStable(byX, func(i, j int) bool { return byX[i].X < byX[j].X })
+	byX := slices.Clone(group)
+	slices.SortStableFunc(byX, compareItemX)
 
 	clusterStart := byX[0].X
 	clusterEnd := clusterStart + effectiveMergeWidth(byX[0])
@@ -362,8 +372,19 @@ func shouldPreserveStreamOrder(group []*TextItem) bool {
 		return false
 	}
 
+	// A backtrack can also continue a short fragment after a bullet.
+	// Track the rightmost bullet preceding the last non-empty item so
+	// an overlay never needs to rescan the whole line.
+	var last *TextItem
+	bulletX := float32(math.Inf(-1))
 	for i := 0; i+1 < len(group); i++ {
 		prev, next := group[i], group[i+1]
+		if strings.TrimSpace(prev.Text) != "" {
+			if last != nil && isStandaloneBullet(last.Text) {
+				bulletX = maxF32(bulletX, last.X)
+			}
+			last = prev
+		}
 		fontSize := maxF32(prev.FontSize, next.FontSize)
 		backtrack := fontSize * 0.25
 		nextEnd := next.X + effectiveMergeWidth(next)
@@ -391,34 +412,10 @@ func shouldPreserveStreamOrder(group []*TextItem) bool {
 			return true
 		}
 
-		if hasNearBullet(group, i, next.X, fontSize) {
+		if last != nil && next.X <= bulletX+fontSize*3 &&
+			len([]rune(strings.TrimSpace(last.Text))) <= 8 && hasPhraseContinuationShape(next.Text) {
 			return true
 		}
-	}
-	return false
-}
-
-// hasNearBullet reports a bullet earlier in the line that the item at index
-// idx+1 backtracks under, with only a short fragment in between.
-func hasNearBullet(group []*TextItem, idx int, nextX, fontSize float32) bool {
-	bulletIndex := -1
-	for k := 0; k <= idx; k++ {
-		if isStandaloneBullet(group[k].Text) && nextX <= group[k].X+fontSize*3.0 {
-			bulletIndex = k
-			break
-		}
-	}
-	if bulletIndex < 0 || bulletIndex >= idx {
-		return false
-	}
-
-	for k := idx; k > bulletIndex; k-- {
-		t := strings.TrimSpace(group[k].Text)
-		if t == "" {
-			continue
-		}
-		return len([]rune(t)) <= 8 &&
-			hasPhraseContinuationShape(group[idx+1].Text)
 	}
 	return false
 }
@@ -441,7 +438,7 @@ const minTrackedGaps = 4
 // the whole run is one word.
 func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32, ok bool) {
 	first := group[start]
-	if len([]rune(strings.TrimSpace(first.Text))) != 1 {
+	if first.Type.Kind != KindText || len([]rune(strings.TrimSpace(first.Text))) != 1 {
 		return 0, 0, false
 	}
 	fs := first.FontSize
@@ -456,7 +453,7 @@ func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32,
 	end = start
 
 	for offset, next := range group[start+1:] {
-		if len([]rune(strings.TrimSpace(next.Text))) != 1 {
+		if next.Type != first.Type || len([]rune(strings.TrimSpace(next.Text))) != 1 {
 			break
 		}
 		if absF32(next.FontSize-fs) > fs*0.20 {
@@ -480,11 +477,6 @@ func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32,
 		return 0, 0, false
 	}
 
-	sorted := make([]float32, len(gaps))
-	copy(sorted, gaps)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	median := sorted[len(sorted)/2]
-
 	// Typographic convention gate: display tracking is an all-caps habit, and
 	// Han/Kana never space between glyphs. Mixed- or lowercase Latin runs keep
 	// their boundaries, because geometry alone cannot tell spaced singles
@@ -494,6 +486,8 @@ func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32,
 		return 0, 0, false
 	}
 
+	slices.Sort(gaps)
+	median := gaps[len(gaps)/2]
 	if len(gaps) >= minTrackedGaps {
 		if median <= 0.075 {
 			return 0, 0, false
@@ -501,7 +495,7 @@ func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32,
 	} else {
 		// Short runs demand a stricter shape, since a genuine sequence of
 		// spaced single letters has the same gap count.
-		uniform := sorted[len(sorted)-1] <= maxF32(sorted[0], 0.01)*1.4
+		uniform := gaps[len(gaps)-1] <= maxF32(gaps[0], 0.01)*1.4
 		if median < 0.09 || !uniform {
 			return 0, 0, false
 		}
@@ -517,8 +511,8 @@ func trackedRunSpaceFloor(group []*TextItem, start int) (end int, floor float32,
 	// cluster: split at the largest relative jump. A unimodal run is one word.
 	bestJump := float32(1.0)
 	floor = float32(math.Inf(1))
-	for i := 0; i+1 < len(sorted); i++ {
-		lo, hi := maxF32(sorted[i], 0.01), maxF32(sorted[i+1], 0.01)
+	for i := 0; i+1 < len(gaps); i++ {
+		lo, hi := maxF32(gaps[i], 0.01), maxF32(gaps[i+1], 0.01)
 		if jump := hi / lo; jump > bestJump {
 			bestJump = jump
 			floor = (lo + hi) / 2

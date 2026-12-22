@@ -9,7 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/mdw"
+	"github.com/adrianliechti/go-extract/internal/mdw"
+	"github.com/adrianliechti/go-extract/internal/ooxml/chart"
 	"github.com/adrianliechti/go-extract/internal/ooxml/media"
 	"github.com/adrianliechti/go-extract/internal/ooxml/model"
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
@@ -22,12 +23,13 @@ func Convert(pkg *opc.Package, mainPart string, opts model.Options) (*model.Docu
 	doc.Title = props.Title(pkg)
 
 	images := media.NewCollector(pkg, opts)
+	charts := make(chart.Cache)
 	w := mdw.New()
 
 	slides := slideOrder(pkg, mainPart)
 
 	for i, part := range slides {
-		c := &slideConverter{pkg: pkg, part: part, opts: opts, images: images, w: w}
+		c := &slideConverter{pkg: pkg, part: part, opts: opts, images: images, charts: charts, w: w}
 		if err := c.render(i + 1); err != nil {
 			return nil, err
 		}
@@ -37,7 +39,7 @@ func Convert(pkg *opc.Package, mainPart string, opts model.Options) (*model.Docu
 		doc.SlideCount++
 
 		if opts.SlideNotes {
-			if notes := notesText(pkg, part); notes != "" {
+			if notes := notesText(pkg, part, opts.IncludeHidden); notes != "" {
 				w.Block("> **Notes:** " + notes)
 			}
 		}
@@ -149,11 +151,12 @@ type slideConverter struct {
 	part    string
 	opts    model.Options
 	images  *media.Collector
+	charts  chart.Cache
 	w       *mdw.Writer
 }
 
 func (c *slideConverter) render(number int) error {
-	sl, err := parseSlide(c.pkg, c.part)
+	sl, err := parseSlide(c.pkg, c.part, c.opts.IncludeHidden)
 	if err != nil {
 		return err
 	}
@@ -164,7 +167,7 @@ func (c *slideConverter) render(number int) error {
 
 	// A slide with nothing on it contributes no structure, so it gets no
 	// heading — an empty "## Slide 4" is noise to a reader and to an agent.
-	if len(sl.Shapes) == 0 && len(sl.Tables) == 0 && len(sl.Pics) == 0 {
+	if len(sl.Shapes) == 0 && len(sl.Tables) == 0 && len(sl.Pics) == 0 && len(sl.Charts) == 0 {
 		return c.w.Err()
 	}
 
@@ -193,7 +196,7 @@ func (c *slideConverter) render(number int) error {
 			if text := joinParaText(sh.paras); text != "" {
 				var parts []string
 				for _, p := range sh.paras {
-					parts = append(parts, p.markdown(c.pkg.Rels(c.part), sh.link, mdw.Heading))
+					parts = append(parts, p.Markdown(c.pkg.Rels(c.part), sh.link, mdw.Heading))
 				}
 				c.w.Heading(2, strings.Join(parts, " "))
 				titled = true
@@ -207,6 +210,9 @@ func (c *slideConverter) render(number int) error {
 		c.w.Table(tbl)
 	}
 
+	for _, rel := range sl.Charts {
+		c.charts.Render(c.w, c.pkg, rel, true)
+	}
 	c.renderPics(sl.Pics)
 	return c.w.Err()
 }
@@ -247,7 +253,7 @@ func (c *slideConverter) renderShape(sh *shape) {
 	c.w.EndList()
 	orderedCounters := map[int]int{}
 	for _, p := range sh.paras {
-		text := p.markdown(c.pkg.Rels(c.part), sh.link, mdw.Inline)
+		text := p.Markdown(c.pkg.Rels(c.part), sh.link, mdw.Inline)
 		if text == "" {
 			continue
 		}
@@ -295,13 +301,13 @@ func joinParaText(paras []slidePara) string {
 }
 
 // notesText returns the speaker notes attached to a slide.
-func notesText(pkg *opc.Package, slidePart string) string {
+func notesText(pkg *opc.Package, slidePart string, includeHidden bool) string {
 	for _, rel := range pkg.Rels(slidePart).ByType(opc.RelNotesSlide) {
 		part := rel.ResolvePart()
 		if !pkg.Has(part) {
 			continue
 		}
-		sl, err := parseSlide(pkg, part)
+		sl, err := parseSlide(pkg, part, includeHidden)
 		if err != nil {
 			continue
 		}
@@ -309,7 +315,7 @@ func notesText(pkg *opc.Package, slidePart string) string {
 		for _, sh := range sl.Shapes {
 			for _, p := range sh.paras {
 				if s := strings.TrimSpace(p.text); s != "" {
-					parts = append(parts, p.markdown(pkg.Rels(part), sh.link, mdw.Inline))
+					parts = append(parts, p.Markdown(pkg.Rels(part), sh.link, mdw.Inline))
 				}
 			}
 		}

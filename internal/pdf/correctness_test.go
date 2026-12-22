@@ -6,8 +6,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/go-extract/internal/pdf/content"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 const shiftedCipherText = `8VceZWZTReVW9VdZXReZdhZeYcVdaVTeeHVcZVd8EcVWVccVUHeT:iYZSZe-(,e2'WZ]V
@@ -27,21 +26,22 @@ func TestAnalyzeTextQualityDetectsShiftedCipher(t *testing.T) {
 	for _, chunk := range strings.Fields(shiftedCipherText) {
 		items = append(items, qualityItem(1, chunk))
 	}
-	items = append(items, qualityItem(2, "A clean second page should not be routed to OCR."))
-
-	got := analyzeTextQuality(items)
-	if !got.hasEncodingIssues || len(got.pages) != 1 || got.pages[0] != 1 {
-		t.Fatalf("quality report = %#v, want only page 1", got)
+	_, _, pages, why := classify([]pageExtraction{
+		{page: 1, items: items},
+		{page: 2, items: []TextItem{qualityItem(2, "A clean second page should not be routed to OCR.")}},
+	})
+	if len(pages) != 1 || pages[0] != 1 || len(why) != 1 || why[0].Page != 1 {
+		t.Fatalf("quality report = %#v, want only page 1", why)
 	}
-	if reasons := got.reasons[1]; len(reasons) != 1 || reasons[0] != OCRReasonSuspectedGarbledText {
+	if reasons := why[0].Reasons; len(reasons) != 1 || reasons[0] != OCRReasonSuspectedGarbledText {
 		t.Fatalf("page 1 reasons = %v", reasons)
 	}
 }
 
 func TestAnalyzeTextQualityDoesNotFlagCleanProse(t *testing.T) {
 	prose := strings.Repeat("Certificate of Designations with respect to Series C Preferred Stock. ", 8)
-	if got := analyzeTextQuality([]TextItem{qualityItem(1, prose)}); got.hasEncodingIssues {
-		t.Fatalf("clean prose flagged: %#v", got)
+	if hasEncodingIssues([]TextItem{qualityItem(1, prose)}) {
+		t.Fatal("clean prose flagged")
 	}
 }
 
@@ -146,7 +146,7 @@ func TestTJAdjustmentAdvancesWithoutResolvedFont(t *testing.T) {
 }
 
 func TestCoreFontMetricsFallback(t *testing.T) {
-	fw := coreFontWidths(t.Context(), "Courier")
+	fw := coreFontWidths("Courier")
 	if fw == nil {
 		t.Fatal("Courier core metrics unavailable")
 	}
@@ -156,18 +156,18 @@ func TestCoreFontMetricsFallback(t *testing.T) {
 }
 
 func TestSimpleFontMetricsRejectInvalidValues(t *testing.T) {
-	xref := &model.XRefTable{}
-	invalidRange := types.Dict{
-		"FirstChar": types.Integer(-1), "LastChar": types.Integer(1),
-		"Widths": types.Array{types.Integer(500), types.Integer(500), types.Integer(500)},
+	xref := &reader.File{}
+	invalidRange := content.Dict{
+		"FirstChar": content.Integer(-1), "LastChar": content.Integer(1),
+		"Widths": content.Array{content.Integer(500), content.Integer(500), content.Integer(500)},
 	}
 	if got := parseSimpleWidths(xref, invalidRange); got != nil {
 		t.Fatalf("invalid character range produced metrics: %#v", got)
 	}
 
-	invalidWidth := types.Dict{
-		"FirstChar": types.Integer(65), "LastChar": types.Integer(65),
-		"Widths": types.Array{types.Integer(-1)},
+	invalidWidth := content.Dict{
+		"FirstChar": content.Integer(65), "LastChar": content.Integer(65),
+		"Widths": content.Array{content.Integer(-1)},
 	}
 	got := parseSimpleWidths(xref, invalidWidth)
 	if got == nil || got.widthFor(65) != 0 {
@@ -190,20 +190,20 @@ func TestCIDDecodeRejectsMostlyUnmappedPartialCMap(t *testing.T) {
 }
 
 func TestFormXObjectExtractsTextWithMatrix(t *testing.T) {
-	xref := &model.XRefTable{}
-	fontDict := types.Dict{
-		"Type": types.Name("Font"), "Subtype": types.Name("Type1"), "BaseFont": types.Name("Helvetica"),
+	xref := &reader.File{}
+	fontDict := content.Dict{
+		"Type": content.Name("Font"), "Subtype": content.Name("Type1"), "BaseFont": content.Name("Helvetica"),
 	}
-	formResources := types.Dict{"Font": types.Dict{"F1": fontDict}}
-	form := types.StreamDict{
-		Dict: types.Dict{
-			"Type": types.Name("XObject"), "Subtype": types.Name("Form"),
+	formResources := content.Dict{"Font": content.Dict{"F1": fontDict}}
+	form := &content.Stream{
+		Dict: content.Dict{
+			"Type": content.Name("XObject"), "Subtype": content.Name("Form"),
 			"Resources": formResources,
-			"Matrix":    types.Array{types.Integer(1), types.Integer(0), types.Integer(0), types.Integer(1), types.Integer(100), types.Integer(200)},
+			"Matrix":    content.Array{content.Integer(1), content.Integer(0), content.Integer(0), content.Integer(1), content.Integer(100), content.Integer(200)},
 		},
 		Raw: []byte("BT /F1 12 Tf 1 0 0 1 10 20 Tm (Hello) Tj ET"),
 	}
-	resources := types.Dict{"XObject": types.Dict{"Fm1": form}}
+	resources := content.Dict{"XObject": content.Dict{"Fm1": form}}
 	e := extractor{
 		xref: xref, page: 1, resources: resources,
 		xobjects: buildXObjects(xref, resources), fonts: map[string]*pageFont{},
@@ -238,7 +238,7 @@ func TestActualTextUsesSequenceStartAndOwnMCID(t *testing.T) {
 		t.Fatalf("ActualText items = %#v", e.out.items)
 	}
 	item := e.out.items[0]
-	if item.X != 10 || item.Y != 20 || item.MCID == nil || *item.MCID != 7 {
+	if item.X != 10 || item.Y != 20 || item.Width != 10 || item.MCID == nil || *item.MCID != 7 {
 		t.Fatalf("ActualText item = %#v", item)
 	}
 }
@@ -261,11 +261,101 @@ func TestMarkdownGroupsCodeLinesIntoFence(t *testing.T) {
 		{Page: 1, Y: 20, Items: []TextItem{{Text: "print('hello')", FontSize: 10, Type: ItemType{Kind: KindText}}}},
 		{Page: 1, Y: 10, Items: []TextItem{{Text: "print('world')", FontSize: 10, Type: ItemType{Kind: KindText}}}},
 	}
-	stats := calculateFontStats([]TextItem{
-		{FontSize: 20}, {FontSize: 10}, {FontSize: 10},
-	})
+	stats := calculateFontStats(lines)
 	want := "# Heading\n\n```\nprint('hello')\nprint('world')\n```\n"
 	if got := toMarkdown(lines, stats, DefaultMarkdownOptions()); got != want {
 		t.Fatalf("markdown:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestImageOnlyPageAmidTextStillNeedsOCR(t *testing.T) {
+	text := []TextItem{qualityItem(1, "one"), qualityItem(1, "two"), qualityItem(1, "three")}
+	typ, _, pages, reasons := classify([]pageExtraction{
+		{page: 1, items: text}, {page: 2, hasImages: true}, {page: 3, items: text},
+	})
+	if typ != TypeTextBased || len(pages) != 1 || pages[0] != 2 || len(reasons) != 1 || reasons[0].Reasons[0] != OCRReasonScanned {
+		t.Fatalf("type %v, OCR pages %v, reasons %v", typ, pages, reasons)
+	}
+}
+
+func TestActualTextEncodingAndJoiners(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"\xfe\xff\xd8\x3d\xde\x00", "😀"},
+		{"\xef\xbb\xbfZürich", "Zürich"},
+		{"\x80 item", "• item"},
+		{`a\b`, `a\b`},
+	} {
+		if got := decodeTextString([]byte(tc.in)); got != tc.want {
+			t.Errorf("decodeTextString(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	text := "👩‍💻 می\u200cروم"
+	if got := expandLigatures(text); got != text {
+		t.Errorf("joiners removed from %q: %q", text, got)
+	}
+}
+
+func TestMarkdownPreservesLiteralCodeAndHeading(t *testing.T) {
+	lines := []TextLine{
+		{Items: []TextItem{{Text: "2.5 * Price", FontSize: 20, IsBold: true}}},
+		{Items: []TextItem{{Text: "n := price * 2", FontSize: 10, IsItalic: true}}},
+		{Items: []TextItem{{Text: "```", FontSize: 10, baseFont: "Courier"}}},
+		{Items: []TextItem{{Text: "See", FontSize: 10, Width: 15}, {Text: "n", FontSize: 10, X: 20, baseFont: "Courier"}, {Text: "above.", X: 35, FontSize: 10}}},
+		{Items: []TextItem{{Text: "● Label", FontSize: 10, IsBold: true}}},
+	}
+	want := "# 2.5 * Price\n\n````\nn := price * 2\n```\n````\n\nSee n above.\n\n- **Label**\n"
+	if got := toMarkdown(lines, fontStats{bodySize: 10}, DefaultMarkdownOptions()); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestTextArrayPositionsIncludeLeadingAdjustments(t *testing.T) {
+	e := extractor{
+		fonts:      map[string]*pageFont{"F": {widths: coreFontWidths("Courier")}},
+		gs:         graphicsState{ctm: identity, text: textState{font: "F", fontSize: 10, horizontalScale: 1}},
+		textMatrix: identity,
+	}
+	e.showTextArray(content.Array{
+		content.Integer(-800), content.String("A"), content.Integer(-300), content.String("B"),
+		content.Integer(-1200), content.Integer(-500), content.String("C"),
+	})
+	got := e.out.items
+	if len(got) != 2 || got[0].Text != "A B" || got[1].Text != "C" || absF32(got[0].X-8) > 0.001 || absF32(got[0].Width-15) > 0.001 || absF32(got[1].X-40) > 0.001 || absF32(e.textMatrix[4]-46) > 0.001 {
+		t.Fatalf("TJ items: %+v; final x: %v", got, e.textMatrix[4])
+	}
+}
+
+func BenchmarkPDFTextArray(b *testing.B) {
+	e := extractor{
+		fonts: map[string]*pageFont{"F": {widths: coreFontWidths("Courier")}},
+		gs:    graphicsState{ctm: identity, text: textState{font: "F", fontSize: 10, horizontalScale: 1}},
+	}
+	arr := make(content.Array, 0, 8192)
+	for range 4096 {
+		arr = append(arr, content.String("A"), content.Integer(-10))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		e.out.items = e.out.items[:0]
+		e.textMatrix = identity
+		e.showTextArray(arr)
+	}
+}
+
+func TestTextArrayRetainsUnmappedGlyphAdvance(t *testing.T) {
+	f := &pageFont{
+		cid:       true,
+		widths:    &fontWidths{isCID: true, defaultWidth: 500, unitsScale: 0.001},
+		toUnicode: &cmap{spaces: []codespace{{low: 0, high: 0xffff, nbytes: 2}}, text: map[uint32]string{2: "B"}},
+	}
+	e := extractor{
+		fonts:      map[string]*pageFont{"F": f},
+		gs:         graphicsState{ctm: identity, text: textState{font: "F", fontSize: 10, horizontalScale: 1}},
+		textMatrix: identity,
+	}
+	e.showTextArray(content.Array{content.Integer(-200), content.String{0, 1}, content.Integer(-20), content.String{0, 2}})
+	got := e.out.items
+	if len(got) != 1 || got[0].Text != "B" || absF32(got[0].X-2) > 0.001 || absF32(got[0].Width-10.2) > 0.001 {
+		t.Fatalf("missing glyph shifted text: %+v", got)
 	}
 }

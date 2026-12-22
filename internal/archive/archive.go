@@ -4,6 +4,7 @@
 package archive
 
 import (
+	"archive/zip"
 	"errors"
 	"fmt"
 	"os"
@@ -75,7 +76,7 @@ type Document struct {
 
 // Convert extracts an in-memory ZIP, TAR, or GZIP archive.
 func Convert(data []byte, opts Options) (*Document, error) {
-	return convert(data, "", opts)
+	return convert(data, "", opts, nil)
 }
 
 // ConvertFile reads and extracts an archive from disk.
@@ -84,14 +85,14 @@ func ConvertFile(filePath string, opts Options) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc, err := convert(data, filepath.Base(filePath), opts)
+	doc, err := convert(data, filepath.Base(filePath), opts, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Base(filePath), err)
 	}
 	return doc, nil
 }
 
-func convert(data []byte, sourceName string, opts Options) (*Document, error) {
+func convert(data []byte, sourceName string, opts Options, zr *zip.Reader) (*Document, error) {
 	format := Detect(data)
 	limits := resolveLimits(opts)
 	state := extractionState{
@@ -102,7 +103,16 @@ func convert(data []byte, sourceName string, opts Options) (*Document, error) {
 	var err error
 	switch format {
 	case FormatZIP:
-		err = extractZIP(data, &state)
+		if zr == nil {
+			zr, err = OpenZIP(data, limits.entries)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if uint64(len(zr.File)) > limits.entries {
+			return nil, fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, limits.entries)
+		}
+		err = extractZIP(zr, &state)
 	case FormatTAR:
 		err = extractTAR(data, &state)
 	case FormatGZIP:
@@ -129,14 +139,19 @@ type limits struct {
 	total   uint64
 }
 
+// EntryLimit applies the same default and hard ceiling as archive extraction.
+func EntryLimit(n uint64) uint64 {
+	if n == 0 {
+		return DefaultMaxEntries
+	}
+	return min(n, hardMaxEntries)
+}
+
 func resolveLimits(opts Options) limits {
 	resolved := limits{
-		entries: opts.MaxEntries,
+		entries: EntryLimit(opts.MaxEntries),
 		entry:   opts.MaxEntryBytes,
 		total:   opts.MaxTotalBytes,
-	}
-	if resolved.entries == 0 {
-		resolved.entries = DefaultMaxEntries
 	}
 	if resolved.entry == 0 {
 		resolved.entry = DefaultMaxEntryBytes
@@ -144,7 +159,6 @@ func resolveLimits(opts Options) limits {
 	if resolved.total == 0 {
 		resolved.total = DefaultMaxTotalBytes
 	}
-	resolved.entries = min(resolved.entries, hardMaxEntries)
 	resolved.entry = min(resolved.entry, uint64(hardMaxEntryBytes))
 	resolved.total = min(resolved.total, uint64(hardMaxTotalBytes))
 	return resolved

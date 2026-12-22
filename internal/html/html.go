@@ -5,37 +5,18 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"mime"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
-	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/strikethrough"
-	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
+	"github.com/adrianliechti/go-extract/internal/mdw"
 	"github.com/adrianliechti/go-extract/internal/model"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
+	"golang.org/x/text/encoding/charmap"
 )
-
-var markdownConverter = newMarkdownConverter()
-
-func newMarkdownConverter() *converter.Converter {
-	conv := converter.NewConverter(
-		converter.WithPlugins(
-			base.NewBasePlugin(),
-			commonmark.NewCommonmarkPlugin(),
-			table.NewTablePlugin(),
-			strikethrough.NewStrikethroughPlugin(),
-		),
-	)
-	for _, tag := range []string{"svg", "template", "object", "embed"} {
-		conv.Register.TagType(tag, converter.TagTypeRemove, converter.PriorityStandard)
-	}
-	return conv
-}
 
 // Options configures HTML conversion.
 type Options struct {
@@ -47,6 +28,11 @@ type Options struct {
 	// "text/html; charset=iso-8859-1". When empty, encoding is sniffed from the
 	// document according to the HTML standard.
 	ContentType string
+
+	// MainContentOnly prefers a main landmark, a single article, or a unique
+	// articleBody element. It excludes navigation, footers and sidebars in
+	// the selected section. Otherwise the full visible body is retained.
+	MainContentOnly bool
 }
 
 // Document is the result of converting HTML to Markdown.
@@ -58,27 +44,28 @@ type Document struct {
 // Convert decodes and converts an in-memory HTML document or fragment. A document
 // title is prepended as an H1 unless the converted body already starts with one.
 func Convert(data []byte, opts Options) (*Document, error) {
-	source, err := decode(data, opts.ContentType)
+	return convert(context.Background(), data, opts)
+}
+
+func convert(ctx context.Context, data []byte, opts Options) (*Document, error) {
+	doc, err := parse(data, opts.ContentType)
 	if err != nil {
 		return nil, err
 	}
-	title, documentBase := metadata(source)
-	baseURL := strings.TrimSpace(opts.BaseURL)
-	if baseURL == "" {
-		baseURL = documentBase
+	title, err := prepare(doc, opts)
+	if err != nil {
+		return nil, err
 	}
-
-	var convertOptions []converter.ConvertOptionFunc
-	if baseURL != "" {
-		convertOptions = append(convertOptions, converter.WithDomain(baseURL))
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	markdown, err := markdownConverter.ConvertString(source, convertOptions...)
+	result, err := render(ctx, doc)
 	if err != nil {
 		return nil, fmt.Errorf("html: convert to Markdown: %w", err)
 	}
-	markdown = strings.TrimSpace(markdown)
+	markdown := strings.TrimSpace(result)
 	if title != "" && !strings.HasPrefix(markdown, "# ") {
-		markdown = strings.TrimSpace("# " + title + "\n\n" + markdown)
+		markdown = strings.TrimSpace("# " + mdw.EscapeProse(title, mdw.Heading, true) + "\n\n" + markdown)
 	}
 	return &Document{
 		Markdown: markdown,
@@ -105,7 +92,7 @@ func ToMarkdown(data []byte, opts Options) (string, error) {
 
 // Detect reports whether data contains recognizable HTML markup.
 func Detect(data []byte) bool {
-	if len(bytes.TrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 || bytes.IndexByte(data, 0) >= 0 {
 		return false
 	}
 	tokenizer := html.NewTokenizer(bytes.NewReader(data))
@@ -131,76 +118,49 @@ func isHTMLTag(name string) bool {
 	switch name {
 	case "html", "head", "body", "p", "div", "span", "main", "article", "section", "nav",
 		"h1", "h2", "h3", "h4", "h5", "h6", "a", "img", "table", "thead", "tbody",
-		"tr", "th", "td", "ul", "ol", "li", "blockquote", "pre", "code", "strong", "em", "br", "hr":
+		"tr", "th", "td", "ul", "ol", "li", "blockquote", "pre", "code", "strong", "em", "br", "hr",
+		"math", "sub", "sup", "b", "i", "del", "s", "strike", "u", "dl", "dt", "dd", "details", "summary", "figure", "figcaption":
 		return true
 	default:
 		return false
 	}
 }
 
-func decode(data []byte, contentType string) (string, error) {
-	if contentType == "" {
-		contentType = "text/html"
-	}
-	reader, err := charset.NewReader(bytes.NewReader(data), contentType)
-	if err != nil {
-		return "", fmt.Errorf("html: decode: %w", err)
-	}
-	decoded, err := io.ReadAll(reader)
-	if err != nil {
-		return "", fmt.Errorf("html: decode: %w", err)
-	}
-	return strings.TrimPrefix(string(decoded), "\ufeff"), nil
-}
+var xmlCharset = regexp.MustCompile(`^<\?xml\s+[^?]*\bencoding\s*=\s*["']([a-zA-Z0-9_.-]+)["']`)
 
-func metadata(source string) (title, baseURL string) {
-	doc, err := html.Parse(strings.NewReader(source))
+func parse(data []byte, contentType string) (*html.Node, error) {
+	// XHTML writers may declare their encoding solely in an XML prolog.
+	if bytes.HasPrefix(data, []byte("<?xml")) {
+		_, params, _ := mime.ParseMediaType(contentType)
+		if match := xmlCharset.FindSubmatch(data[:min(len(data), 512)]); match != nil && params["charset"] == "" {
+			contentType = "application/xhtml+xml; charset=" + string(match[1])
+		}
+	}
+	enc, name, _ := charset.DetermineEncoding(data, contentType)
+	// The sniffer only samples the first 1024 bytes. If that sample is
+	// ASCII, prefer valid UTF-8 over its Windows-1252 fallback. An explicit
+	// charset (including a meta declaration) still takes precedence.
+	if name == "utf-8" {
+		if !utf8.Valid(data) {
+			data = bytes.ToValidUTF8(data, []byte("\ufffd"))
+		}
+	} else if enc != charmap.Windows1252 || !utf8.Valid(data) {
+		var err error
+		data, err = enc.NewDecoder().Bytes(data)
+		if err != nil {
+			return nil, fmt.Errorf("html: decode: %w", err)
+		}
+	}
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	doc, err := html.Parse(bytes.NewReader(data))
 	if err != nil {
-		return "", ""
+		// x/net/html reports its built-in depth limit without a sentinel.
+		if strings.Contains(err.Error(), "open stack of elements exceeds") {
+			return nil, fmt.Errorf("%w: %w", model.ErrResourceLimit, err)
+		}
+		return nil, fmt.Errorf("html: parse: %w", err)
 	}
-	var walk func(*html.Node)
-	walk = func(node *html.Node) {
-		if node.Type == html.ElementNode {
-			switch strings.ToLower(node.Data) {
-			case "svg", "template", "object", "embed":
-				// Removed content must not supply the document title or base URL.
-				return
-			case "title":
-				if title == "" {
-					title = strings.Join(strings.Fields(nodeText(node)), " ")
-				}
-			case "base":
-				if baseURL == "" {
-					for _, attr := range node.Attr {
-						if strings.EqualFold(attr.Key, "href") {
-							baseURL = strings.TrimSpace(attr.Val)
-							break
-						}
-					}
-				}
-			}
-		}
-		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
-		}
-	}
-	walk(doc)
-	return title, baseURL
-}
-
-func nodeText(node *html.Node) string {
-	var text strings.Builder
-	var walk func(*html.Node)
-	walk = func(current *html.Node) {
-		if current.Type == html.TextNode {
-			text.WriteString(current.Data)
-		}
-		for child := current.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
-		}
-	}
-	walk(node)
-	return text.String()
+	return doc, nil
 }
 
 // Extractor adapts HTML conversion to the unified extraction interface.
@@ -216,9 +176,6 @@ func NewExtractor(opts Options) *Extractor {
 // Supports reports whether input is HTML based on its markup or text-format
 // hints. A media type or .html-style extension permits plain HTML fragments.
 func (e *Extractor) Supports(input model.Input) bool {
-	if Detect(input.Data) {
-		return true
-	}
 	mediaType, _, _ := mime.ParseMediaType(input.MediaType)
 	if strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml") {
 		return len(input.Data) > 0
@@ -227,7 +184,7 @@ func (e *Extractor) Supports(input model.Input) bool {
 	case ".html", ".htm", ".xhtml":
 		return len(input.Data) > 0
 	default:
-		return false
+		return Detect(input.Data)
 	}
 }
 
@@ -237,10 +194,10 @@ func (e *Extractor) Extract(ctx context.Context, input model.Input) (*model.Docu
 		return nil, err
 	}
 	opts := e.Options
-	if input.MediaType != "" {
+	if _, params, _ := mime.ParseMediaType(input.MediaType); params["charset"] != "" || opts.ContentType == "" {
 		opts.ContentType = input.MediaType
 	}
-	doc, err := Convert(input.Data, opts)
+	doc, err := convert(ctx, input.Data, opts)
 	if err != nil {
 		return nil, err
 	}

@@ -108,6 +108,11 @@ func hexValue(b byte) int {
 // normalizePercent decodes unreserved ASCII, retains reserved octets, and
 // encodes non-ASCII UTF-8 bytes for equivalent ZIP/IRI lookup.
 func normalizePercent(s string) (string, bool) {
+	// Most package paths are already plain ASCII. Avoid allocating a
+	// copy on every part or relationship lookup.
+	if !strings.Contains(s, "%") && strings.IndexFunc(s, func(r rune) bool { return r >= 128 }) < 0 {
+		return s, true
+	}
 	const hex = "0123456789ABCDEF"
 	var out strings.Builder
 	for i := 0; i < len(s); i++ {

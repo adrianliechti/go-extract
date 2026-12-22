@@ -3,6 +3,8 @@ package pdf
 import (
 	"errors"
 	"time"
+
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 // Type classifies a PDF by how its content is stored.
@@ -60,6 +62,7 @@ const (
 	OCRReasonSuspectedGarbledText = "suspected_garbled_text"
 	OCRReasonScanned              = "scanned"
 	OCRReasonNoText               = "no_text"
+	OCRReasonCorruptPage          = "corrupt_page"
 	OCRReasonVectorText           = "vector_text"
 )
 
@@ -75,6 +78,8 @@ type Result struct {
 	ProcessingTime time.Duration
 	// PagesNeedingOCR lists 1-indexed pages that should be routed to OCR.
 	PagesNeedingOCR []uint32
+	// PagesUsingEmbeddedOCR lists pages where an existing OCR layer added text.
+	PagesUsingEmbeddedOCR []uint32
 	// OCRReasonsByPage explains the PagesNeedingOCR entries.
 	OCRReasonsByPage []PageOCRReasons
 	// Title comes from the PDF metadata, when present.
@@ -97,13 +102,16 @@ type Options struct {
 	Pages []uint32
 	// Password decrypts an encrypted PDF.
 	Password string
+	// UseEmbeddedOCR reads invisible text on likely scans with little or
+	// no visible text. It does not run OCR or load image pixels.
+	UseEmbeddedOCR bool
 }
 
 // Errors returned by the package.
 var (
 	// ErrEncrypted is returned when a PDF needs a password that was not
 	// supplied, or the supplied password was rejected.
-	ErrEncrypted = errors.New("pdf: document is encrypted")
+	ErrEncrypted = reader.ErrEncrypted
 	// ErrNotAPDF is returned when the input is not a PDF at all.
 	ErrNotAPDF = errors.New("pdf: not a PDF file")
 	// ErrNotImplemented marks pipeline stages still being ported.

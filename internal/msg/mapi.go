@@ -3,14 +3,11 @@ package msg
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 
-	"github.com/abemedia/go-cfb"
 	"github.com/adrianliechti/go-extract/internal/textutil"
 )
 
@@ -26,46 +23,20 @@ const (
 )
 
 type mapiObject struct {
-	storage    *cfb.Storage
-	streams    map[uint32][]byte
-	fixed      map[uint32]uint64
-	codePage   int
-	streamSize int64
+	storage  *storage
+	streams  map[uint32][]byte
+	fixed    map[uint32]uint64
+	codePage int
 }
 
-func readMAPIObject(storage *cfb.Storage, messageObject bool, maxStream int64) (*mapiObject, error) {
+func readMAPIObject(storage *storage, messageObject bool) *mapiObject {
 	o := &mapiObject{
-		storage:    storage,
-		streams:    make(map[uint32][]byte),
-		fixed:      make(map[uint32]uint64),
-		codePage:   1252,
-		streamSize: maxStream,
+		storage:  storage,
+		streams:  storage.streams,
+		fixed:    make(map[uint32]uint64),
+		codePage: 1252,
 	}
-	var properties []byte
-	for _, entry := range storage.Entries {
-		stream, ok := entry.(*cfb.Stream)
-		if !ok {
-			continue
-		}
-		if stream.Size < 0 || stream.Size > maxStream {
-			return nil, fmt.Errorf("%w: MSG stream %q is too large", ErrResourceLimit, stream.Name)
-		}
-		data, err := io.ReadAll(io.LimitReader(stream.Open(), maxStream+1))
-		if err != nil {
-			return nil, fmt.Errorf("msg: read MSG stream %q: %w", stream.Name, err)
-		}
-		if int64(len(data)) > maxStream {
-			return nil, fmt.Errorf("%w: MSG stream %q is too large", ErrResourceLimit, stream.Name)
-		}
-		if strings.EqualFold(stream.Name, "__properties_version1.0") {
-			properties = data
-			continue
-		}
-		if tag, ok := streamPropertyTag(stream.Name); ok {
-			o.streams[tag] = data
-		}
-	}
-
+	properties := storage.properties
 	headerSize := 8
 	if messageObject {
 		headerSize = 32
@@ -92,12 +63,12 @@ func readMAPIObject(storage *cfb.Storage, messageObject bool, maxStream int64) (
 			break
 		}
 	}
-	return o, nil
+	return o
 }
 
 func streamPropertyTag(name string) (uint32, bool) {
 	const prefix = "__substg1.0_"
-	if len(name) < len(prefix)+8 || !strings.EqualFold(name[:len(prefix)], prefix) {
+	if len(name) != len(prefix)+8 || !strings.EqualFold(name[:len(prefix)], prefix) {
 		return 0, false
 	}
 	value, err := strconv.ParseUint(name[len(prefix):len(prefix)+8], 16, 32)
@@ -147,19 +118,19 @@ func (o *mapiObject) time(id uint16) time.Time {
 	return filetime(value)
 }
 
-func (o *mapiObject) childStorages(prefix string) []*cfb.Storage {
-	var result []*cfb.Storage
-	for _, entry := range o.storage.Entries {
-		if storage, ok := entry.(*cfb.Storage); ok && strings.HasPrefix(strings.ToLower(storage.Name), strings.ToLower(prefix)) {
+func (o *mapiObject) childStorages(prefix string) []*storage {
+	var result []*storage
+	for _, storage := range o.storage.children {
+		if strings.HasPrefix(strings.ToLower(storage.name), strings.ToLower(prefix)) {
 			result = append(result, storage)
 		}
 	}
 	return result
 }
 
-func (o *mapiObject) childStorage(name string) *cfb.Storage {
-	for _, entry := range o.storage.Entries {
-		if storage, ok := entry.(*cfb.Storage); ok && strings.EqualFold(storage.Name, name) {
+func (o *mapiObject) childStorage(name string) *storage {
+	for _, storage := range o.storage.children {
+		if strings.EqualFold(storage.name, name) {
 			return storage
 		}
 	}

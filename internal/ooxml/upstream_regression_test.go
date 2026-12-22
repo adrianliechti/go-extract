@@ -1,7 +1,6 @@
 package ooxml_test
 
 import (
-	"bytes"
 	"errors"
 	"os"
 	"os/exec"
@@ -10,26 +9,11 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/go-extract/internal/ooxml"
-
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/renderer/html"
 )
 
 // These synthetic cases exercise the contracts fixed in office-open-xml-viewer
-// 5e31e9dbd/36b9b281c and Docling ffce1917/04eefdd3/85081410. They do not use
-// either converter's output as an oracle: expected text and coordinates come
-// from the authored XML, and a separate GFM parser checks Markdown semantics.
-func renderGFM(t *testing.T, markdown string) string {
-	t.Helper()
-	var out bytes.Buffer
-	md := goldmark.New(goldmark.WithExtensions(extension.GFM), goldmark.WithRendererOptions(html.WithUnsafe()))
-	if err := md.Convert([]byte(markdown), &out); err != nil {
-		t.Fatal(err)
-	}
-	return out.String()
-}
-
+// 5e31e9dbd/36b9b281c and Docling ffce1917/04eefdd3/85081410. Check the
+// exact Markdown syntax, including escaping, indentation and cell boundaries.
 func TestUpstreamDocxLiteralTextAndLinkPolicy(t *testing.T) {
 	body := `<w:p><w:r><w:t># Literal heading</w:t></w:r></w:p>
 <w:p><w:r><w:t>1</w:t></w:r><w:r><w:t>. split</w:t></w:r></w:p>
@@ -37,8 +21,8 @@ func TestUpstreamDocxLiteralTextAndLinkPolicy(t *testing.T) {
 <w:p><w:hyperlink xmlns:r="` + officeRelsNS + `" r:id="bad"><w:r><w:t>blocked</w:t></w:r></w:hyperlink></w:p>
 <w:p><w:r><w:t>!</w:t></w:r><w:hyperlink xmlns:r="` + officeRelsNS + `" r:id="ok"><w:r><w:t>linked</w:t></w:r></w:hyperlink></w:p>`
 	rels := testPackagePart{name: "word/_rels/document.xml.rels", text: `<Relationships xmlns="` + packageRelsNS + `"><Relationship Id="bad" Type="` + officeRelsNS + `/hyperlink" TargetMode="External" Target="javascript:alert(1)"/><Relationship Id="ok" Type="` + officeRelsNS + `/hyperlink" TargetMode="External" Target="https://example.com/"/></Relationships>`}
-	got := renderGFM(t, convertDocxBody(t, body, rels).Markdown)
-	want := "<p># Literal heading</p>\n<p>1. split</p>\n<p>~~literal~~ &amp;copy;</p>\n<p>blocked</p>\n<p>!<a href=\"https://example.com/\">linked</a></p>\n"
+	got := convertDocxBody(t, body, rels).Markdown
+	want := "\\# Literal heading\n\n1\\. split\n\n\\~\\~literal\\~\\~ \\&copy;\n\nblocked\n\n\\![linked](https://example.com/)\n"
 	if got != want {
 		t.Fatalf("rendered document:\n%s\nwant:\n%s", got, want)
 	}
@@ -90,8 +74,8 @@ func TestUpstreamPptxGroupCoordinatesAndShapeLink(t *testing.T) {
 
 func TestUpstreamPptxLiteralText(t *testing.T) {
 	doc := upstreamSlide(t, upstreamShape("&lt;b&gt;literal&lt;/b&gt; **plain**", "0", ""))
-	got := renderGFM(t, doc.Markdown)
-	if !strings.Contains(got, "<p>&lt;b&gt;literal&lt;/b&gt; **plain**</p>") {
+	got := doc.Markdown
+	if got != "## Slide 1\n\n\\<b\\>literal\\</b\\> \\*\\*plain\\*\\*\n" {
 		t.Fatalf("document text became markup:\n%s", got)
 	}
 }
@@ -100,14 +84,10 @@ func TestUpstreamDocxHeadingTableAndSplitIndentation(t *testing.T) {
 	body := `<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Topic ###</w:t><w:br/><w:t>continued</w:t></w:r></w:p>
 <w:p><w:r><w:t xml:space="preserve">  </w:t></w:r><w:r><w:t xml:space="preserve">  &lt;b&gt;literal&lt;/b&gt;</w:t></w:r></w:p>
 <w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>a|b</w:t><w:br/><w:t># literal</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
-	got := renderGFM(t, convertDocxBody(t, body).Markdown)
-	for _, want := range []string{"<h1>Topic ### continued</h1>", "&lt;b&gt;literal&lt;/b&gt;", "<strong>a|b # literal</strong>"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "<pre>") || strings.Count(got, "<th>") != 1 {
-		t.Fatalf("text introduced structure:\n%s", got)
+	got := convertDocxBody(t, body).Markdown
+	const want = "# Topic \\#\\#\\# continued\n\n\\<b\\>literal\\</b\\>\n\n| **a\\|b # literal** |\n| --- |\n"
+	if got != want {
+		t.Fatalf("Markdown = %q, want %q", got, want)
 	}
 }
 
@@ -151,14 +131,9 @@ func TestUpstreamXlsxLiteralCellsAndAuthoredFormatting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := renderGFM(t, doc.Markdown)
-	for _, want := range []string{"<h2>Data ###</h2>", "<strong>&lt;b&gt;literal&lt;/b&gt; **plain** | &amp;copy;</strong>", `<a href="https://example.com/a%7Cb">linked</a>`} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q:\n%s", want, got)
-		}
-	}
-	if strings.Count(got, "<th>") != 2 {
-		t.Fatalf("pipe escaped its cell:\n%s", got)
+	const want = "## Data \\#\\#\\#\n\n| **\\<b\\>literal\\</b\\> \\*\\*plain\\*\\* \\| \\&copy;** | [linked](https://example.com/a%7Cb) |\n| --- | --- |\n"
+	if doc.Markdown != want {
+		t.Fatalf("Markdown = %q, want %q", doc.Markdown, want)
 	}
 }
 
@@ -188,17 +163,17 @@ func TestSourceRepositoryFixtures(t *testing.T) {
 			path string
 			want []string
 		}{
-			{"tests/data/docx/sources/unit_test_formatting.docx", []string{"<em>italic</em>", "<strong>bold</strong>", `href="https://github.com/DS4SD/docling"`}},
-			{"tests/data/docx/sources/docx_rich_cells.docx", []string{"<table>", "Column A", "Column B", "Paragraph"}},
-			{"tests/data/xlsx/sources/xlsx_01.xlsx", []string{"<table>", "col-1", "col-4"}},
-			{"tests/data/pptx/sources/powerpoint_sample.pptx", []string{"Test Table Slide", "<table>", "Class1", "Class2"}},
+			{"tests/data/docx/sources/unit_test_formatting.docx", []string{"*italic*", "**bold**", "](https://github.com/DS4SD/docling)"}},
+			{"tests/data/docx/sources/docx_rich_cells.docx", []string{"| --- |", "Column A", "Column B", "Paragraph"}},
+			{"tests/data/xlsx/sources/xlsx_01.xlsx", []string{"| --- |", "col-1", "col-4"}},
+			{"tests/data/pptx/sources/powerpoint_sample.pptx", []string{"Test Table Slide", "| --- |", "Class1", "Class2"}},
 		}},
 		{"GO_EXTRACT_OOXML_VIEWER", []struct {
 			path string
 			want []string
 		}{
 			{"packages/docx/public/demo/sample-1.docx", []string{"CANOPY", "Cathedral", "Beneath the Canopy"}},
-			{"packages/xlsx/public/demo/sample-1.xlsx", []string{"Evergreen Research Reserve", "<table>", "Regional Overview"}},
+			{"packages/xlsx/public/demo/sample-1.xlsx", []string{"Evergreen Research Reserve", "| --- |", "Regional Overview"}},
 			{"packages/pptx/public/demo/sample-1.pptx", []string{"STATE OF THE FOREST", "Annual Ecological Review"}},
 		}},
 	} {
@@ -213,9 +188,8 @@ func TestSourceRepositoryFixtures(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					rendered := renderGFM(t, doc.Markdown)
 					for _, want := range fixture.want {
-						if !strings.Contains(rendered, want) {
+						if !strings.Contains(doc.Markdown, want) {
 							t.Errorf("missing %q in %s", want, fixture.path)
 						}
 					}

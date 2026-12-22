@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/adrianliechti/go-extract/internal/mdw"
 	"github.com/adrianliechti/go-extract/internal/textutil"
 )
 
@@ -35,7 +37,7 @@ type Document struct {
 // Detect reports whether data begins with an RTF document header.
 func Detect(data []byte) bool {
 	data = bytes.TrimLeftFunc(data, unicode.IsSpace)
-	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
 	return len(data) >= len(`{\rtf`) && strings.EqualFold(string(data[:len(`{\rtf`)]), `{\rtf`)
 }
 
@@ -53,7 +55,16 @@ func Convert(data []byte, opts Options) (*Document, error) {
 	if !Detect(data) {
 		return nil, ErrNotRTF
 	}
-	return &Document{Markdown: ToText(data, opts)}, nil
+	return convert(data, opts)
+}
+
+func convert(data []byte, opts Options) (*Document, error) {
+	w := mdw.New()
+	body := parse(data, opts, w)
+	if err := w.Err(); err != nil {
+		return nil, err
+	}
+	return &Document{Markdown: body}, nil
 }
 
 // ConvertFile reads and extracts an RTF document from disk.
@@ -86,13 +97,40 @@ type state struct {
 // ToText strips RTF markup. It is also used for decompressed RTF bodies
 // embedded in Outlook MSG files, whose fallback code page comes from MAPI.
 func ToText(data []byte, opts Options) string {
+	return parse(data, opts, nil)
+}
+
+// A nil writer requests plain text for mail bodies. In Markdown mode we
+// buffer consecutive \trowd rows only until ordinary prose resumes.
+func parse(data []byte, opts Options, w *mdw.Writer) string {
 	codePage := opts.CodePage
 	if codePage <= 0 {
 		codePage = 1252
 	}
 	states := []state{{ucSkip: 1}}
 	var out strings.Builder
+	var rows [][]string
+	var row []string
+	inRow := false
+	flush := func() {
+		if len(rows) > 0 {
+			w.Table(rows)
+			rows = nil
+		}
+		if text := normalize(out.String()); text != "" {
+			w.Block(text)
+		}
+		out.Reset()
+	}
+	var high rune
 	for i := 0; i < len(data); {
+		if w != nil && w.Err() != nil {
+			return ""
+		}
+		if high != 0 && !bytes.HasPrefix(data[i:], []byte("\\u")) {
+			out.WriteRune(utf8.RuneError)
+			high = 0
+		}
 		switch data[i] {
 		case '{':
 			states = append(states, states[len(states)-1])
@@ -138,13 +176,23 @@ func ToText(data []byte, opts Options) string {
 				i++
 				continue
 			case '\'':
-				if i+2 < len(data) {
-					if value, err := strconv.ParseUint(string(data[i+1:i+3]), 16, 8); err == nil && !current.skip {
-						out.WriteString(textutil.DecodeCodePage([]byte{byte(value)}, codePage))
+				// A multi-byte code page may use several adjacent hex escapes
+				// for a single character.
+				var raw []byte
+				for i+2 < len(data) && data[i] == '\'' {
+					if v, err := strconv.ParseUint(string(data[i+1:i+3]), 16, 8); err == nil && !current.skip {
+						raw = append(raw, byte(v))
 					}
 					i += 3
-					continue
+					if i+3 >= len(data) || data[i] != '\\' || data[i+1] != '\'' {
+						break
+					}
+					i++
 				}
+				if len(raw) > 0 {
+					out.WriteString(textutil.DecodeCodePage(raw, codePage))
+				}
+				continue
 			}
 			start := i
 			for i < len(data) && ((data[i] >= 'a' && data[i] <= 'z') || (data[i] >= 'A' && data[i] <= 'Z')) {
@@ -171,8 +219,45 @@ func ToText(data []byte, opts Options) string {
 			}
 			current = &states[len(states)-1]
 			switch word {
-			case "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "generator", "datastore", "themedata", "xmlnstbl":
+			case "fldinst", "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "generator", "datastore", "themedata", "xmlnstbl":
 				current.skip = true
+			case "bin":
+				if number > 0 {
+					i += min(number, len(data)-i)
+				}
+			case "trowd":
+				if !current.skip && w != nil && !inRow {
+					if strings.TrimSpace(out.String()) != "" {
+						flush()
+					}
+					out.Reset()
+					inRow = true
+				}
+			case "cell":
+				if !current.skip {
+					if inRow {
+						row = append(row, mdw.EscapeCell(normalize(out.String())))
+						out.Reset()
+					} else {
+						out.WriteByte('\t')
+					}
+				}
+			case "row":
+				if !current.skip {
+					if inRow {
+						if v := strings.TrimSpace(out.String()); v != "" {
+							row = append(row, mdw.EscapeCell(v))
+						}
+						if len(row) > 0 {
+							rows = append(rows, row)
+						}
+						out.Reset()
+						row = nil
+						inRow = false
+					} else {
+						out.WriteByte('\n')
+					}
+				}
 			case "ansicpg":
 				if hasNumber && number > 0 {
 					codePage = number
@@ -183,13 +268,25 @@ func ToText(data []byte, opts Options) string {
 				}
 			case "u":
 				if !current.skip && hasNumber {
-					value := number
-					if value < 0 {
-						value += 65536
+					r := rune(uint16(number))
+					if high != 0 {
+						if r >= 0xdc00 && r <= 0xdfff {
+							r = utf16.DecodeRune(high, r)
+						} else {
+							out.WriteRune(utf8.RuneError)
+						}
+						high = 0
 					}
-					out.WriteRune(rune(value))
+					if r >= 0xd800 && r <= 0xdbff {
+						high = r
+					} else {
+						out.WriteRune(r)
+					}
 				}
 				for skipped := 0; skipped < current.ucSkip && i < len(data); skipped++ {
+					if data[i] == '{' || data[i] == '}' {
+						break
+					}
 					if data[i] == '\\' && i+3 < len(data) && data[i+1] == '\'' {
 						i += 4
 					} else {
@@ -249,6 +346,16 @@ func ToText(data []byte, opts Options) string {
 				}
 			}
 		}
+	}
+	if high != 0 {
+		out.WriteRune(utf8.RuneError)
+	}
+	if w != nil && (inRow || len(rows) > 0 || w.Len() > 0) {
+		if len(row) > 0 {
+			rows = append(rows, row)
+		}
+		flush()
+		return strings.TrimSpace(w.String())
 	}
 	return normalize(out.String())
 }

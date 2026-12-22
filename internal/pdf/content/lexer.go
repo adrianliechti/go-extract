@@ -3,6 +3,11 @@ package content
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/adrianliechti/go-extract/internal/model"
 )
 
 // MaxOperations bounds how many instructions a single content stream may
@@ -10,7 +15,7 @@ import (
 const MaxOperations = 1_000_000
 
 // ErrTooManyOperations is returned when a stream exceeds MaxOperations.
-var ErrTooManyOperations = errors.New("content: operation limit exceeded")
+var ErrTooManyOperations = fmt.Errorf("%w: PDF operation count", model.ErrResourceLimit)
 
 func isWhitespace(b byte) bool {
 	switch b {
@@ -31,70 +36,93 @@ func isDelimiter(b byte) bool {
 func isRegular(b byte) bool { return !isWhitespace(b) && !isDelimiter(b) }
 
 type lexer struct {
-	data []byte
-	pos  int
+	data           []byte
+	pos            int
+	depth          int
+	objects        int
+	file           bool
+	invalidOperand bool
+	err            error
 }
 
-// Decode tokenizes a content stream into its operations.
-//
-// Unlike lopdf's Content::decode, comments are skipped during lexing rather
-// than by a pre-pass, so streams with `%` inside string literals need no
-// sanitization. Malformed constructs are skipped rather than aborting the
-// stream: partial extraction beats none on real-world PDFs.
-func Decode(data []byte) ([]Operation, error) {
-	l := &lexer{data: data}
-	var ops []Operation
-	var operands []Object
+// ParseObject reads one value from a file, returning the number of bytes
+// consumed. References are only legal here, never among drawing operands.
+func ParseObject(data []byte) (Object, int, error) {
+	l := lexer{data: data, file: true}
+	l.skipSpace()
+	o, ok := l.readObject()
+	if l.err != nil {
+		return nil, 0, l.err
+	}
+	if !ok || l.pos > len(data) {
+		return nil, 0, errors.New("invalid PDF object")
+	}
+	return o, l.pos, nil
+}
 
+// Decode collects operations for consumers that need random access, such
+// as font CMaps. Page interpretation can consume them directly with Walk.
+func Decode(data []byte) ([]Operation, error) {
+	var ops []Operation
+	err := Walk(data, func(op Operation) error {
+		op.Operands = slices.Clone(op.Operands)
+		ops = append(ops, op)
+		return nil
+	})
+	return ops, err
+}
+
+// Walk reads one instruction at a time. The operand slice is reused after
+// visit returns. Strings, dictionaries and nested arrays remain valid.
+func Walk(data []byte, visit func(Operation) error) error {
+	l := lexer{data: data}
+	operands := make([]Object, 0, 6)
+	count := 0
 	for {
 		l.skipSpace()
 		if l.pos >= len(l.data) {
-			break
+			return l.err
 		}
-
-		if obj, ok := l.readObject(); ok {
-			// Cap operand accumulation so a stream of pure numbers with no
-			// operator cannot grow without bound.
+		obj, ok := l.readObject()
+		if l.err != nil {
+			return l.err
+		}
+		if ok {
 			if len(operands) < 512 {
 				operands = append(operands, obj)
 			}
 			continue
 		}
-
 		kw := l.readKeyword()
 		if kw == "" {
-			// Unconsumable byte (stray delimiter); skip it to stay in sync.
+			// Skip a stray delimiter so a malformed stream cannot stall.
 			l.pos++
 			continue
 		}
-
-		switch kw {
-		case "true":
-			operands = append(operands, Bool(true))
-			continue
-		case "false":
-			operands = append(operands, Bool(false))
-			continue
-		case "null":
-			operands = append(operands, Null{})
-			continue
-		case "BI":
-			// Inline image: parse its dict, then skip the binary payload.
-			if img, ok := l.readInlineImage(); ok {
-				ops = append(ops, img)
+		op := Operation{Operator: kw, Operands: operands}
+		if kw == "BI" {
+			op, ok = l.readInlineImage()
+			if !ok {
+				operands = operands[:0]
+				continue
 			}
+		}
+		count++
+		if count > MaxOperations {
+			return ErrTooManyOperations
+		}
+		if l.invalidOperand {
+			// Some Quartz streams use enormous coordinates for an empty
+			// clipping path. Discard the offending drawing instruction only.
+			l.invalidOperand = false
 			operands = operands[:0]
 			continue
 		}
-
-		ops = append(ops, Operation{Operator: kw, Operands: operands})
-		if len(ops) > MaxOperations {
-			return ops, ErrTooManyOperations
+		if err := visit(op); err != nil {
+			return err
 		}
-		operands = nil
+		operands = operands[:0]
 	}
-
-	return ops, nil
 }
 
 // skipSpace advances past whitespace and comments. A `%` outside a string runs
@@ -122,6 +150,24 @@ func (l *lexer) readObject() (Object, bool) {
 	if l.pos >= len(l.data) {
 		return nil, false
 	}
+	l.objects++
+	if l.depth >= 128 || l.objects > 4*MaxOperations {
+		l.err = fmt.Errorf("%w: PDF object size or depth", model.ErrResourceLimit)
+		l.pos = len(l.data)
+		return nil, false
+	}
+	if b := l.data[l.pos]; b == 't' || b == 'f' || b == 'n' {
+		start := l.pos
+		switch l.readKeyword() {
+		case "true":
+			return Bool(true), true
+		case "false":
+			return Bool(false), true
+		case "null":
+			return Null{}, true
+		}
+		l.pos = start
+	}
 
 	switch b := l.data[l.pos]; {
 	case b == '/':
@@ -132,15 +178,48 @@ func (l *lexer) readObject() (Object, bool) {
 		if l.pos+1 < len(l.data) && l.data[l.pos+1] == '<' {
 			return l.readDict(), true
 		}
+		l.pos++ // consume '<'
 		return l.readHexString(), true
 	case b == '[':
 		return l.readArray(), true
 	case b == ']' || b == '>' || b == ')' || b == '}' || b == '{':
 		return nil, false
 	case b >= '0' && b <= '9', b == '+', b == '-', b == '.':
-		return l.readNumber(), true
+		value := l.readNumber()
+		if id, ok := value.(Integer); l.file && ok && id > 0 && id <= 0x7fffffff {
+			if ref, ok := l.reference(int(id)); ok {
+				return ref, true
+			}
+		}
+		return value, true
 	}
 	return nil, false
+}
+
+// A reference is "number generation R". Leave adjacent ordinary numbers
+// untouched when this lookahead does not match.
+func (l *lexer) reference(id int) (Ref, bool) {
+	ahead := *l
+	ahead.skipSpace()
+	start := ahead.pos
+	generation := 0
+	for ahead.pos < len(ahead.data) && ahead.data[ahead.pos] >= '0' && ahead.data[ahead.pos] <= '9' {
+		generation = generation*10 + int(ahead.data[ahead.pos]-'0')
+		if generation > 65535 {
+			return Ref{}, false
+		}
+		ahead.pos++
+	}
+	if ahead.pos == start {
+		return Ref{}, false
+	}
+	ahead.skipSpace()
+	if ahead.pos >= len(ahead.data) || ahead.data[ahead.pos] != 'R' ||
+		ahead.pos+1 < len(ahead.data) && isRegular(ahead.data[ahead.pos+1]) {
+		return Ref{}, false
+	}
+	l.pos = ahead.pos + 1
+	return Ref{id, generation}, true
 }
 
 func (l *lexer) readKeyword() string {
@@ -204,7 +283,15 @@ func (l *lexer) readNumber() Object {
 		mag = -mag
 	}
 
-	if isReal || len(fracPart) > 0 {
+	if math.IsNaN(mag) || math.Abs(mag) > math.MaxFloat32 {
+		if l.file {
+			l.err = errors.New("pdf: numeric operand out of range")
+		} else {
+			l.invalidOperand = true
+		}
+		return Integer(0)
+	}
+	if isReal || mag >= 1<<63 || mag < -(1<<63) {
 		return Real(mag)
 	}
 	return Integer(int64(mag))
@@ -213,7 +300,14 @@ func (l *lexer) readNumber() Object {
 // readName reads a `/Name`, resolving `#XX` hex escapes (PDF 32000-1 7.3.5).
 func (l *lexer) readName() Name {
 	l.pos++ // consume '/'
-	var out []byte
+	start := l.pos
+	for l.pos < len(l.data) && isRegular(l.data[l.pos]) && l.data[l.pos] != '#' {
+		l.pos++
+	}
+	if l.pos == len(l.data) || l.data[l.pos] != '#' {
+		return Name(l.data[start:l.pos])
+	}
+	out := append([]byte(nil), l.data[start:l.pos]...)
 	for l.pos < len(l.data) && isRegular(l.data[l.pos]) {
 		b := l.data[l.pos]
 		if b == '#' && l.pos+2 < len(l.data) {
@@ -303,10 +397,16 @@ func (l *lexer) readLiteralString() String {
 	return out
 }
 
-// readHexString reads `< ... >`, ignoring interior whitespace. An odd number of
+// DecodeASCIIHex decodes a stream with the ASCIIHexDecode filter. It uses
+// the same syntax as a PDF hex string without the initial '<'.
+func DecodeASCIIHex(data []byte) []byte {
+	l := lexer{data: data}
+	return l.readHexString()
+}
+
+// readHexString reads through '>', ignoring interior whitespace. An odd number of
 // digits is padded with a trailing zero per PDF 32000-1 7.3.4.3.
 func (l *lexer) readHexString() String {
-	l.pos++ // consume '<'
 	var out []byte
 	var cur byte
 	half := false
@@ -335,6 +435,8 @@ func (l *lexer) readHexString() String {
 }
 
 func (l *lexer) readArray() Array {
+	l.depth++
+	defer func() { l.depth-- }()
 	l.pos++ // consume '['
 	arr := Array{}
 	for l.pos < len(l.data) {
@@ -361,6 +463,8 @@ func (l *lexer) readArray() Array {
 }
 
 func (l *lexer) readDict() Dict {
+	l.depth++
+	defer func() { l.depth-- }()
 	l.pos += 2 // consume '<<'
 	d := Dict{}
 	for l.pos < len(l.data) {
@@ -386,19 +490,11 @@ func (l *lexer) readDict() Dict {
 		l.skipSpace()
 		val, ok := l.readObject()
 		if !ok {
-			if kw := l.readKeyword(); kw != "" {
-				switch kw {
-				case "true":
-					val = Bool(true)
-				case "false":
-					val = Bool(false)
-				default:
-					val = Null{}
-				}
-			} else {
+			if kw := l.readKeyword(); kw == "" {
 				l.pos++
 				continue
 			}
+			val = Null{}
 		}
 		d[key] = val
 	}
@@ -422,14 +518,7 @@ func (l *lexer) readInlineImage() (Operation, bool) {
 			if val, ok := l.readObject(); ok {
 				d[key] = val
 			} else if kw := l.readKeyword(); kw != "" {
-				switch kw {
-				case "true":
-					d[key] = Bool(true)
-				case "false":
-					d[key] = Bool(false)
-				default:
-					d[key] = Name(kw)
-				}
+				d[key] = Name(kw)
 			}
 			continue
 		}

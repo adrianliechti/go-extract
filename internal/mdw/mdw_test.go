@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
+	"github.com/adrianliechti/go-extract/internal/model"
 )
 
 func TestListItemBoundsIndentation(t *testing.T) {
@@ -83,17 +83,17 @@ func TestOutputBudgetIsStickyAndIncludesStructure(t *testing.T) {
 	}
 	w.Block("x")
 	w.Raw("later")
-	if !errors.Is(w.Err(), opc.ErrResourceLimit) || w.Len() != 6 {
+	if !errors.Is(w.Err(), model.ErrResourceLimit) || w.Len() != 6 {
 		t.Fatal("output budget did not stop subsequent writes")
 	}
 	w = New()
 	w.limit = 12
 	w.Table([][]string{{"a"}}) // Header, separator and delimiters must all count.
-	if !errors.Is(w.Err(), opc.ErrResourceLimit) {
+	if !errors.Is(w.Err(), model.ErrResourceLimit) {
 		t.Fatal("table syntax bypassed budget")
 	}
 	w = New()
-	if w.AdmitTable(int(^uint(0)>>1), 512) || !errors.Is(w.Err(), opc.ErrResourceLimit) {
+	if w.AdmitTable(int(^uint(0)>>1), 512) || !errors.Is(w.Err(), model.ErrResourceLimit) {
 		t.Fatal("overflowing table admitted")
 	}
 }

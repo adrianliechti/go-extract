@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 
 	"github.com/adrianliechti/go-extract/internal/archive"
+	"github.com/adrianliechti/go-extract/internal/delimited"
 	"github.com/adrianliechti/go-extract/internal/eml"
 	"github.com/adrianliechti/go-extract/internal/html"
 	"github.com/adrianliechti/go-extract/internal/model"
 	"github.com/adrianliechti/go-extract/internal/msg"
+	"github.com/adrianliechti/go-extract/internal/odf"
 	"github.com/adrianliechti/go-extract/internal/ooxml"
 	"github.com/adrianliechti/go-extract/internal/pdf"
 	"github.com/adrianliechti/go-extract/internal/rtf"
@@ -33,6 +35,8 @@ type (
 	PDFOptions = pdf.Options
 	// OOXMLOptions configures Office document conversion and archive limits.
 	OOXMLOptions = ooxml.Options
+	// ODFOptions configures OpenDocument conversion. Archive limits use ArchiveOptions.
+	ODFOptions = odf.Options
 	// RTFOptions configures Rich Text Format decoding.
 	RTFOptions = rtf.Options
 	// HTMLOptions configures HTML decoding and relative URL resolution.
@@ -49,13 +53,19 @@ const (
 	FormatDOCX     = model.FormatDOCX
 	FormatXLSX     = model.FormatXLSX
 	FormatPPTX     = model.FormatPPTX
+	FormatODT      = model.FormatODT
+	FormatODS      = model.FormatODS
+	FormatODP      = model.FormatODP
 	FormatRTF      = model.FormatRTF
 	FormatZIP      = model.FormatZIP
 	FormatTAR      = model.FormatTAR
 	FormatGZIP     = model.FormatGZIP
 	FormatText     = model.FormatText
 	FormatMarkdown = model.FormatMarkdown
+	FormatCSV      = model.FormatCSV
+	FormatTSV      = model.FormatTSV
 	FormatHTML     = model.FormatHTML
+	FormatEPUB     = model.FormatEPUB
 	FormatEML      = model.FormatEML
 	FormatMSG      = model.FormatMSG
 )
@@ -72,6 +82,7 @@ const (
 var (
 	ErrUnsupportedFormat = model.ErrUnsupportedFormat
 	ErrResourceLimit     = model.ErrResourceLimit
+	ErrEncrypted         = model.ErrEncrypted
 )
 
 const (
@@ -86,6 +97,7 @@ type Options struct {
 	Archive ArchiveOptions
 	PDF     PDFOptions
 	OOXML   OOXMLOptions
+	ODF     ODFOptions
 	RTF     RTFOptions
 	HTML    HTMLOptions
 	Message MessageOptions
@@ -128,13 +140,15 @@ func New(opts Options) *Dispatcher {
 	extractors := append([]Extractor(nil), opts.Extractors...)
 	extractors = append(extractors,
 		pdf.NewExtractor(opts.PDF),
-		ooxml.NewExtractor(opts.OOXML),
-		archive.NewExtractor(opts.Archive),
+		archiveExtractor{archive.NewExtractor(opts.Archive), ooxml.NewExtractor(opts.OOXML), opts.ODF},
 		rtf.NewExtractor(opts.RTF),
-		html.NewExtractor(opts.HTML),
-		eml.NewExtractor(opts.Message),
 		msg.NewExtractor(opts.Message),
+		// Text hints distinguish Markdown with inline HTML and plain text
+		// with mail-like headers. An email may in turn have an HTML body.
+		delimited.Extractor{},
 		text.NewExtractor(),
+		eml.NewExtractor(opts.Message),
+		html.NewExtractor(opts.HTML),
 	)
 
 	maxDepth := opts.MaxDepth
@@ -179,6 +193,9 @@ func Bytes(ctx context.Context, data []byte, opts Options) (*Document, error) {
 
 // File reads and recursively extracts a file, using its name as a format hint.
 func (d *Dispatcher) File(ctx context.Context, path string) (*Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -198,15 +215,6 @@ func (d *Dispatcher) Bytes(ctx context.Context, data []byte) (*Document, error) 
 
 // Extract dispatches one input and recursively extracts supported attachments.
 func (d *Dispatcher) Extract(ctx context.Context, input Input) (*Document, error) {
-	state := extractionState{}
-	return d.extractAt(ctx, input, &state, 0)
-}
-
-type extractionState struct {
-	documents int
-}
-
-func (d *Dispatcher) extractAt(ctx context.Context, input Input, state *extractionState, depth int) (*Document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -214,12 +222,30 @@ func (d *Dispatcher) extractAt(ctx context.Context, input Input, state *extracti
 	if extractor == nil {
 		return nil, model.ErrUnsupportedFormat
 	}
+	state := extractionState{}
+	return d.extractAt(ctx, input, extractor, &state, 0)
+}
+
+type extractionState struct {
+	documents int
+}
+
+func (d *Dispatcher) extractAt(ctx context.Context, input Input, extractor Extractor, state *extractionState, depth int) (*Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := d.claimDocument(state); err != nil {
 		return nil, err
 	}
 	doc, err := extractor.Extract(ctx, input)
 	if err != nil {
 		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("extract: %T returned a nil document without an error", extractor)
 	}
 	if doc.Name == "" {
 		doc.Name = input.Name
@@ -261,14 +287,14 @@ func (d *Dispatcher) enrichAttachments(ctx context.Context, doc *Document, state
 			}
 		} else if len(attachment.Data) > 0 {
 			input := Input{Name: attachment.Name, MediaType: attachment.MediaType, Data: attachment.Data}
-			if d.match(input) != nil {
+			if extractor := d.match(input); extractor != nil {
 				switch {
 				case depth >= d.maxDepth:
 					attachment.Error = d.depthError().Error()
 				case d.maxAttachmentBytes >= 0 && int64(len(attachment.Data)) > d.maxAttachmentBytes:
 					attachment.Error = fmt.Errorf("%w: attachment %q is %d bytes (maximum %d)", model.ErrResourceLimit, attachment.Name, len(attachment.Data), d.maxAttachmentBytes).Error()
 				default:
-					child, err := d.extractAt(ctx, input, state, depth+1)
+					child, err := d.extractAt(ctx, input, extractor, state, depth+1)
 					if err != nil {
 						if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 							return err
@@ -289,6 +315,14 @@ func (d *Dispatcher) enrichAttachments(ctx context.Context, doc *Document, state
 
 func (d *Dispatcher) match(input Input) Extractor {
 	for _, extractor := range d.extractors {
+		// Validating a text hint requires decoding the entire input.
+		// Keep that result local to this call, even for nested attachments.
+		if _, ok := extractor.(*text.Extractor); ok {
+			if matched := text.Match(input); matched != nil {
+				return matched
+			}
+			continue
+		}
 		if extractor != nil && extractor.Supports(input) {
 			return extractor
 		}

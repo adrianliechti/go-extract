@@ -6,15 +6,6 @@ import (
 	"unicode"
 )
 
-// textQualityReport is the extracted-text backstop for detector-only signals.
-// Font dictionaries can look valid while their CMaps still produce replacement
-// characters, CID mojibake, or printable substitution-cipher garbage.
-type textQualityReport struct {
-	pages             []uint32
-	hasEncodingIssues bool
-	reasons           map[uint32][]string
-}
-
 type pageTextQualityEvidence struct {
 	chars                 int
 	replacementChars      int
@@ -139,19 +130,12 @@ func (s *cipherGarbleStats) looksGarbled() bool {
 	return caseShifts || permutedLanguage
 }
 
-func analyzeTextQuality(items []TextItem) textQualityReport {
-	evidence := map[uint32]*pageTextQualityEvidence{}
-	reasons := map[uint32][]string{}
-
+func hasEncodingIssues(items []TextItem) bool {
+	var e pageTextQualityEvidence
 	for i := range items {
 		item := &items[i]
 		if item.Type.Kind != KindText {
 			continue
-		}
-		e := evidence[item.Page]
-		if e == nil {
-			e = &pageTextQualityEvidence{}
-			evidence[item.Page] = e
 		}
 		for _, r := range item.Text {
 			if !unicode.IsSpace(r) {
@@ -162,7 +146,7 @@ func analyzeTextQuality(items []TextItem) textQualityReport {
 
 		switch textSpanIssue(item.Text) {
 		case textSpanStrong:
-			addOCRReason(reasons, item.Page, OCRReasonSuspectedGarbledText)
+			return true
 		case textSpanReplacement:
 			replacements, longest := replacementTextStats(item.Text)
 			e.replacementChars += replacements
@@ -171,25 +155,7 @@ func analyzeTextQuality(items []TextItem) textQualityReport {
 		}
 	}
 
-	for page, e := range evidence {
-		if len(reasons[page]) > 0 {
-			continue
-		}
-		if replacementEvidenceNeedsOCR(e) || e.cipher.looksGarbled() {
-			addOCRReason(reasons, page, OCRReasonSuspectedGarbledText)
-		}
-	}
-
-	pages := make([]uint32, 0, len(reasons))
-	for page := range reasons {
-		pages = append(pages, page)
-	}
-	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-	return textQualityReport{
-		pages:             pages,
-		hasEncodingIssues: len(pages) > 0,
-		reasons:           reasons,
-	}
+	return replacementEvidenceNeedsOCR(&e) || e.cipher.looksGarbled()
 }
 
 func textSpanIssue(text string) textSpanIssueKind {
@@ -362,13 +328,4 @@ func isGarbageText(text string) bool {
 	}
 	total := alphanumeric + other
 	return total >= 50 && alphanumeric*2 < total
-}
-
-func addOCRReason(reasons map[uint32][]string, page uint32, reason string) {
-	for _, existing := range reasons[page] {
-		if existing == reason {
-			return
-		}
-	}
-	reasons[page] = append(reasons[page], reason)
 }

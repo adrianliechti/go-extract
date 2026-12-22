@@ -2,16 +2,12 @@ package pdf
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/adrianliechti/go-extract/internal/pdf/content"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
-
-// maxOperations caps content stream size. A page beyond this is pathological
-// (generated vector art, usually) and extracting it would not terminate in any
-// useful time.
-const maxOperations = 1_000_000
 
 // pageExtraction is everything one page yields.
 type pageExtraction struct {
@@ -25,6 +21,9 @@ type pageExtraction struct {
 	// hasImages records whether the page invoked any image XObject, which the
 	// classifier needs in order to tell a scanned page from an empty one.
 	hasImages bool
+	// Only revisit pages that actually showed text in rendering mode 3.
+	hasInvisibleText bool
+	usedEmbeddedOCR  bool
 	// operations is the content stream operator count, used to distinguish a
 	// genuinely blank page from one this package failed to read.
 	operations int
@@ -67,14 +66,16 @@ type markedContent struct {
 
 // extractor holds the state machine for one page.
 type extractor struct {
-	xref      *model.XRefTable
+	xref      *reader.File
 	page      uint32
 	fonts     map[string]*pageFont
-	resources types.Dict
+	fontCache map[content.Ref]*pageFont
+	resources content.Dict
 	// xobjects keeps the resource object as well as its subtype so Form
 	// XObjects can execute their own content streams and nested resources.
 	xobjects  map[string]xObjectResource
 	formDepth int
+	formErr   error
 	// includeInvisible extracts Tr 3 text, which carries the OCR layer of a
 	// scanned page.
 	includeInvisible bool
@@ -112,55 +113,35 @@ type point struct{ x, y float32 }
 
 type xObjectResource struct {
 	subtype string
-	object  types.Object
+	object  content.Object
 }
 
 const maxFormXObjectDepth = 5
 
 // extractPage runs the content stream of one page and returns its text items
 // and painted geometry.
-func extractPage(ctx context.Context, xref *model.XRefTable, pageNr int, includeInvisible bool) (pageExtraction, error) {
+func (d *document) extractPage(ctx context.Context, pageNr int, includeInvisible bool) (pageExtraction, error) {
+	xref := d.xref
 	empty := pageExtraction{page: uint32(pageNr)}
 
-	d, _, attrs, err := xref.PageDict(ctx, pageNr, false)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	if d == nil {
-		return empty, nil
+	if pageNr < 1 || pageNr > len(xref.Pages) {
+		return empty, errors.New("pdf: page out of range")
 	}
-
-	var resources types.Dict
-	if attrs != nil {
-		resources = attrs.Resources
-	}
-
-	data, err := xref.PageContent(d, pageNr)
-	if err != nil {
-		// A page with no content stream is legal and simply has no text.
-		if err == model.ErrNoContent {
-			return empty, nil
-		}
-		return empty, err
-	}
-
-	// The lexer is inline-image aware and skips comments only between tokens.
-	// A byte-level comment pre-pass would corrupt arbitrary binary image data
-	// containing '%'.
-	ops, err := content.Decode(data)
-	if err != nil && len(ops) == 0 {
-		return empty, err
-	}
-	// A page beyond this operator count is pathological generated vector art;
-	// extracting it would not terminate in any useful time.
-	if len(ops) > maxOperations {
-		return empty, nil
+	attrs := &xref.Pages[pageNr-1]
+	resources := attrs.Resources
+	data, streamErr := xref.PageContent(*attrs)
+	if streamErr != nil && len(data) == 0 {
+		return empty, streamErr
 	}
 
 	e := &extractor{
 		xref:             xref,
 		page:             uint32(pageNr),
-		fonts:            buildPageFonts(ctx, xref, resources),
+		fonts:            buildPageFonts(ctx, xref, resources, d.fonts),
+		fontCache:        d.fonts,
 		resources:        resources,
 		xobjects:         buildXObjects(xref, resources),
 		includeInvisible: includeInvisible,
@@ -171,18 +152,14 @@ func extractPage(ctx context.Context, xref *model.XRefTable, pageNr int, include
 		lineMatrix: identity,
 	}
 	e.out.page = uint32(pageNr)
-	e.out.operations = len(ops)
-
-	for _, op := range ops {
-		if err := ctx.Err(); err != nil {
-			return empty, err
-		}
-		e.run(ctx, op)
-	}
-	if err := ctx.Err(); err != nil {
+	e.out.failed = streamErr != nil
+	if err := e.runStream(ctx, data); err != nil {
 		return empty, err
 	}
 
+	if err := e.addFields(ctx, attrs.Dict); err != nil {
+		return empty, err
+	}
 	clipAndNormalizePage(&e.out, attrs)
 	e.correctRotation()
 	markTextDecorations(e.out.items, e.out.rects, e.out.lines, e.page)
@@ -196,7 +173,7 @@ func extractPage(ctx context.Context, xref *model.XRefTable, pageNr int, include
 // stream for several pages and expose a different region on each page. Keeping
 // off-page objects duplicates text and tables, while leaving a non-zero lower
 // left corner shifts every downstream layout calculation.
-func clipAndNormalizePage(page *pageExtraction, attrs *model.InheritedPageAttrs) {
+func clipAndNormalizePage(page *pageExtraction, attrs *reader.Page) {
 	if attrs == nil {
 		return
 	}
@@ -208,8 +185,8 @@ func clipAndNormalizePage(page *pageExtraction, attrs *model.InheritedPageAttrs)
 		return
 	}
 
-	llx, lly := float32(box.LL.X), float32(box.LL.Y)
-	urx, ury := float32(box.UR.X), float32(box.UR.Y)
+	llx, lly := box[0], box[1]
+	urx, ury := box[2], box[3]
 	if urx <= llx || ury <= lly {
 		return
 	}
@@ -300,15 +277,31 @@ func clipLineToBox(line *Line, llx, lly, urx, ury float32) bool {
 }
 
 // buildXObjects maps resource names to the streams invoked by Do.
-func buildXObjects(xref *model.XRefTable, resources types.Dict) map[string]xObjectResource {
+func buildXObjects(xref *reader.File, resources content.Dict) map[string]xObjectResource {
 	out := map[string]xObjectResource{}
-	xo := dictOf(xref, resources["XObject"])
+	xo := xref.Dict(resources["XObject"])
 	for name, ref := range xo {
-		if d := dictOf(xref, ref); d != nil {
-			out[name] = xObjectResource{subtype: nameOf(xref, d["Subtype"]), object: ref}
+		if d := xref.Dict(ref); d != nil {
+			out[string(name)] = xObjectResource{subtype: nameOf(xref, d["Subtype"]), object: ref}
 		}
 	}
 	return out
+}
+
+// runStream shares the page budget with every nested form. Keeping operands
+// only until their operator is executed avoids materializing the whole page.
+func (e *extractor) runStream(ctx context.Context, data []byte) error {
+	return content.Walk(data, func(op content.Operation) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.out.operations >= content.MaxOperations {
+			return content.ErrTooManyOperations
+		}
+		e.out.operations++
+		e.run(ctx, op)
+		return e.formErr
+	})
 }
 
 // run dispatches one content stream operation.
@@ -502,7 +495,11 @@ func (e *extractor) currentFont() *pageFont {
 
 // invisible reports whether glyphs should be measured but not emitted.
 func (e *extractor) invisible() bool {
-	return (e.gs.text.renderMode == 3 && !e.includeInvisible) || e.suppressGlyphs
+	if e.gs.text.renderMode == 3 && !e.includeInvisible {
+		e.out.hasInvisibleText = true
+		return true
+	}
+	return e.suppressGlyphs
 }
 
 // showText handles Tj and the show-text half of ' and ".
@@ -542,6 +539,12 @@ func (e *extractor) showText(raw []byte) {
 // showTextArray handles TJ, splitting the array at column-sized gaps so that
 // text set across a table row does not become one run.
 func (e *extractor) showTextArray(arr content.Array) {
+	if len(arr) == 1 {
+		if raw := bytesOperand(arr[0]); raw != nil {
+			e.showText(raw)
+			return
+		}
+	}
 	f := e.currentFont()
 	invisible := e.invisible() || f == nil
 
@@ -554,66 +557,68 @@ func (e *extractor) showTextArray(arr content.Array) {
 	}
 	columnGapThreshold := spaceThreshold * 4
 
-	type sub struct {
-		text   string
-		startW float32
-		endW   float32
+	// Emit each column as soon as its gap arrives. Adjustments before
+	// the first glyph move its origin, without making the glyph wider.
+	var cur strings.Builder
+	var startW, totalW float32
+	var voted, started bool
+	flush := func() {
+		text := cur.String()
+		cur.Reset()
+		started = false
+		if trimSpace(text) == "" {
+			return
+		}
+		if !voted {
+			e.voteDirection(e.textMatrix.mul(e.gs.ctm))
+			voted = true
+		}
+		offset := e.textMatrix
+		offset[4] += startW * e.textMatrix[0]
+		offset[5] += startW * e.textMatrix[1]
+		combined := offset.riseAdjusted(e.gs.text.rise).mul(e.gs.ctm)
+		var width float32
+		if f.widths != nil {
+			width = absF32((totalW - startW) * combined[0])
+		}
+		e.emit(expandLigatures(text), combined, width, f)
 	}
-	var subs []sub
-	var cur string
-	var subStartW, totalW float32
 
 	for _, el := range arr {
 		if n, ok := content.Float(el); ok {
 			nv := float32(n)
-			displacement := -nv / 1000 * e.gs.text.fontSize * e.gs.text.horizontalScale
-			switch {
-			case !invisible && nv < -columnGapThreshold && cur != "":
-				subs = append(subs, sub{text: cur, startW: subStartW, endW: totalW})
-				cur = ""
-				totalW += displacement
-				subStartW = totalW
-			default:
-				totalW += displacement
-				if !invisible && nv < -spaceThreshold && cur != "" && !endsWithSpace(cur) {
-					cur += " "
+			if cur.Len() > 0 {
+				switch {
+				case nv < -columnGapThreshold:
+					flush()
+				case nv < -spaceThreshold && !strings.HasSuffix(cur.String(), " "):
+					cur.WriteByte(' ')
 				}
 			}
+			totalW -= nv / 1000 * e.gs.text.fontSize * e.gs.text.horizontalScale
 			continue
 		}
 
 		raw := bytesOperand(el)
-		if raw == nil {
+		if len(raw) == 0 {
 			continue
+		}
+		if !invisible {
+			// A missing character mapping can decode to an empty string.
+			// The glyph still occupies space in this run.
+			if !started {
+				startW = totalW
+				started = true
+			}
+			cur.WriteString(f.decode(raw))
 		}
 		if f != nil && f.widths != nil {
 			totalW += f.widths.stringWidth(raw, e.gs.text.fontSize,
 				e.gs.text.charSpacing, e.gs.text.wordSpacing) * e.gs.text.horizontalScale
 		}
-		if !invisible {
-			cur += f.decode(raw)
-		}
 	}
-
-	if !invisible && trimSpace(cur) != "" {
-		subs = append(subs, sub{text: cur, startW: subStartW, endW: totalW})
-	}
-
-	if len(subs) > 0 {
-		e.voteDirection(e.textMatrix.mul(e.gs.ctm))
-		scaleX := e.textMatrix[0]*e.gs.ctm[0] + e.textMatrix[1]*e.gs.ctm[2]
-		for _, s := range subs {
-			offset := e.textMatrix
-			offset[4] += s.startW * e.textMatrix[0]
-			offset[5] += s.startW * e.textMatrix[1]
-			combined := offset.riseAdjusted(e.gs.text.rise).mul(e.gs.ctm)
-
-			var width float32
-			if f != nil && f.widths != nil {
-				width = absF32((s.endW - s.startW) * scaleX)
-			}
-			e.emit(expandLigatures(s.text), combined, width, f)
-		}
+	if cur.Len() > 0 {
+		flush()
 	}
 
 	// Numeric TJ adjustments are meaningful even when the font resource is
@@ -731,26 +736,17 @@ func (e *extractor) doXObject(ctx context.Context, name string) {
 // runFormXObject executes a Form's content with its Matrix and resource scope.
 // Forms are isolated graphics objects: their state and unbalanced q/Q or text
 // operators must not leak back into the invoking page stream.
-func (e *extractor) runFormXObject(ctx context.Context, object types.Object) {
+func (e *extractor) runFormXObject(ctx context.Context, object content.Object) {
 	if ctx.Err() != nil || e.formDepth >= maxFormXObjectDepth {
 		return
 	}
-	d := dictOf(e.xref, object)
+	d := e.xref.Dict(object)
 	data := streamBytesOf(e.xref, object)
 	if d == nil || len(data) == 0 {
 		return
 	}
-	ops, err := content.Decode(data)
-	if err != nil && len(ops) == 0 {
-		return
-	}
-	if e.out.operations+len(ops) > maxOperations {
-		return
-	}
-	e.out.operations += len(ops)
-
 	formMatrix := identity
-	if a := arrayOf(e.xref, d["Matrix"]); len(a) >= 6 {
+	if a := e.xref.Array(d["Matrix"]); len(a) >= 6 {
 		for i := range 6 {
 			v, ok := floatOf(e.xref, a[i])
 			if !ok {
@@ -760,10 +756,7 @@ func (e *extractor) runFormXObject(ctx context.Context, object types.Object) {
 			formMatrix[i] = v
 		}
 	}
-	resources := dictOf(e.xref, d["Resources"])
-	if resources == nil {
-		resources = e.resources
-	}
+	resources := e.xref.Dict(d["Resources"])
 
 	savedGS := e.gs
 	savedStack := e.stack
@@ -779,19 +772,16 @@ func (e *extractor) runFormXObject(ctx context.Context, object types.Object) {
 	e.stack = nil
 	e.textMatrix, e.lineMatrix = identity, identity
 	e.inText = false
-	e.fonts = buildPageFonts(ctx, e.xref, resources)
-	e.resources = resources
-	e.xobjects = buildXObjects(e.xref, resources)
+	if resources != nil {
+		e.fonts = buildPageFonts(ctx, e.xref, resources, e.fontCache)
+		e.resources = resources
+		e.xobjects = buildXObjects(e.xref, resources)
+	}
 	e.formDepth++
 	e.pathStart, e.pathCurrent = nil, nil
 	e.pendingSegs, e.pendingRe = nil, nil
 
-	for _, op := range ops {
-		if ctx.Err() != nil {
-			break
-		}
-		e.run(ctx, op)
-	}
+	e.formErr = e.runStream(ctx, data)
 
 	e.formDepth--
 	e.gs = savedGS
@@ -888,7 +878,14 @@ func (e *extractor) endMarkedContent() {
 	if !mc.hasMCID {
 		mcid = e.currentMCID()
 	}
-	e.emitWithState(text, mc.start, 0, mc.pageFont, mc.font, mc.fontSize, mcid)
+	// A replacement for a ligature still occupies the original glyphs'
+	// advance. Losing it inserts a word break partway through the word.
+	end := e.textMatrix.riseAdjusted(e.gs.text.rise).mul(e.gs.ctm)
+	var width float32
+	if absF32(end[5]-mc.start[5]) < 1 {
+		width = maxF32(0, end[4]-mc.start[4])
+	}
+	e.emitWithState(text, mc.start, width, mc.pageFont, mc.font, mc.fontSize, mcid)
 }
 
 // currentMCID returns the innermost marked-content id in scope.
@@ -985,8 +982,4 @@ func bytesOperand(o content.Object) []byte {
 		return s
 	}
 	return nil
-}
-
-func endsWithSpace(s string) bool {
-	return len(s) > 0 && s[len(s)-1] == ' '
 }

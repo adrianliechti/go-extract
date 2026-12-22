@@ -1,13 +1,15 @@
 package pptx
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/mdw"
+	"github.com/adrianliechti/go-extract/internal/mdw"
+	"github.com/adrianliechti/go-extract/internal/ooxml/drawing"
 	"github.com/adrianliechti/go-extract/internal/ooxml/media"
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
 )
@@ -16,6 +18,7 @@ import (
 type slide struct {
 	Shapes []shape
 	Tables [][][]string
+	Charts []opc.Relationship
 	Pics   []slidePic
 	hidden bool
 }
@@ -35,7 +38,7 @@ type shape struct {
 	pic            slidePic
 	x, y           float64
 	cx, cy         float64
-	link           *clickLink
+	link           *drawing.Link
 	isTitle        bool
 	isTextBox      bool
 	inheritsBullet bool
@@ -53,7 +56,7 @@ const (
 
 // slidePara is one paragraph inside a shape.
 type slidePara struct {
-	runs    []slideRun
+	drawing.Text
 	text    string
 	level   int
 	bullet  bulletKind
@@ -63,12 +66,12 @@ type slidePara struct {
 // parseSlide walks a slide part, collecting text bodies, their positions, and
 // any tables. DrawingML nests deeply and varies by producer, so the part is
 // read token-wise rather than through struct tags.
-func parseSlide(pkg *opc.Package, part string) (*slide, error) {
+func parseSlide(pkg *opc.Package, part string, includeHidden bool) (*slide, error) {
 	data, err := pkg.ReadPart(part)
 	if err != nil {
 		return nil, err
 	}
-	dec := xml.NewDecoder(strings.NewReader(string(data)))
+	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
 	dec.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
 
@@ -101,7 +104,7 @@ func parseSlide(pkg *opc.Package, part string) (*slide, error) {
 			}
 			groups = append(groups, *current)
 		case "cNvPr":
-			if len(groups) > 1 {
+			if !includeHidden && len(groups) > 1 {
 				current.hidden = current.hidden || on(attr(se, "hidden"))
 			}
 		case "grpSpPr":
@@ -116,7 +119,7 @@ func parseSlide(pkg *opc.Package, part string) (*slide, error) {
 				return nil, fmt.Errorf("%w: non-finite PowerPoint group transform", opc.ErrResourceLimit)
 			}
 		case "sp":
-			if sh, ok := parseShape(dec, se); ok && !current.hidden {
+			if sh, ok := parseShape(dec, se, includeHidden); ok && !current.hidden {
 				sh.x, sh.y = current.transform.topLeft(sh.x, sh.y, sh.cx, sh.cy)
 				if len(sh.paras) > 0 {
 					s.Shapes = append(s.Shapes, sh)
@@ -127,11 +130,17 @@ func parseSlide(pkg *opc.Package, part string) (*slide, error) {
 				}
 			}
 		case "graphicFrame":
-			if tbl, ok := parseGraphicFrame(dec, se, rels); ok && !current.hidden {
-				s.Tables = append(s.Tables, tbl)
+			tbl, chart := parseGraphicFrame(dec, rels, includeHidden)
+			if !current.hidden {
+				if len(tbl) > 0 {
+					s.Tables = append(s.Tables, tbl)
+				}
+				if chart.Type == opc.RelChart || chart.Type == opc.RelChartEx {
+					s.Charts = append(s.Charts, chart)
+				}
 			}
 		case "pic":
-			if pic, ok := parsePic(dec, se); ok && !current.hidden {
+			if pic, ok := parsePic(dec, se, includeHidden); ok && !current.hidden {
 				pic.x, pic.y = current.transform.topLeft(pic.x, pic.y, pic.cx, pic.cy)
 				s.Pics = append(s.Pics, pic)
 			}
@@ -142,7 +151,7 @@ func parseSlide(pkg *opc.Package, part string) (*slide, error) {
 }
 
 // parseShape decodes a p:sp element into a shape.
-func parseShape(dec *xml.Decoder, start xml.StartElement) (shape, bool) {
+func parseShape(dec *xml.Decoder, start xml.StartElement, includeHidden bool) (shape, bool) {
 	var sh shape
 	depth := 1
 
@@ -159,7 +168,7 @@ func parseShape(dec *xml.Decoder, start xml.StartElement) (shape, bool) {
 				sh.hidden = on(attr(t, "hidden"))
 				sh.pic.alt = firstNonEmpty(attr(t, "descr"), attr(t, "title"), attr(t, "name"))
 				var props struct {
-					Link *clickLink `xml:"hlinkClick"`
+					Link *drawing.Link `xml:"hlinkClick"`
 				}
 				if err := dec.DecodeElement(&props, &t); err != nil {
 					return sh, false
@@ -205,14 +214,13 @@ func parseShape(dec *xml.Decoder, start xml.StartElement) (shape, bool) {
 			depth--
 		}
 	}
-	return sh, !sh.hidden && (len(sh.paras) > 0 || sh.pic.blip.RelID != "" || sh.pic.blip.SVGRelID != "")
+	return sh, (includeHidden || !sh.hidden) && (len(sh.paras) > 0 || sh.pic.blip.RelID != "" || sh.pic.blip.SVGRelID != "")
 }
 
 // parseTextParagraph decodes an a:p element, concatenating its runs.
 func parseTextParagraph(dec *xml.Decoder, start xml.StartElement) (slidePara, bool) {
 	var p slidePara
 
-	var b strings.Builder
 	depth := 1
 
 	for depth > 0 {
@@ -237,35 +245,21 @@ func parseTextParagraph(dec *xml.Decoder, start xml.StartElement) (slidePara, bo
 			case "buAutoNum":
 				p.bullet = bulletOrdered
 				p.startAt, _ = strconv.Atoi(attr(t, "startAt"))
-			case "r", "fld":
-				var run struct {
-					Text  string `xml:"t"`
-					Props struct {
-						Link *clickLink `xml:"hlinkClick"`
-					} `xml:"rPr"`
+			default:
+				handled, err := p.ReadRun(dec, t)
+				if err != nil {
+					return p, false
 				}
-				if err := dec.DecodeElement(&run, &t); err == nil {
-					b.WriteString(run.Text)
-					p.runs = append(p.runs, slideRun{text: run.Text, link: run.Props.Link})
+				if handled {
+					depth--
 				}
-				depth--
-			case "t":
-				var text string
-				if err := dec.DecodeElement(&text, &t); err == nil {
-					b.WriteString(text)
-					p.runs = append(p.runs, slideRun{text: text})
-				}
-				depth--
-			case "br":
-				b.WriteString(" ")
-				p.runs = append(p.runs, slideRun{text: " "})
 			}
 		case xml.EndElement:
 			depth--
 		}
 	}
 
-	p.text = normalizeSpace(b.String())
+	p.text = p.Plain()
 	p.level = mdw.ClampListDepth(p.level)
 	if strings.TrimSpace(p.text) == "" {
 		return p, false
@@ -273,9 +267,10 @@ func parseTextParagraph(dec *xml.Decoder, start xml.StartElement) (slidePara, bo
 	return p, true
 }
 
-// parseGraphicFrame extracts a table from a p:graphicFrame element.
-func parseGraphicFrame(dec *xml.Decoder, start xml.StartElement, rels opc.Relationships) ([][]string, bool) {
+// A graphic frame can hold either a table or a reference to chart data.
+func parseGraphicFrame(dec *xml.Decoder, rels opc.Relationships, includeHidden bool) ([][]string, opc.Relationship) {
 	var rows [][]string
+	var chart opc.Relationship
 	hidden := false
 	depth := 1
 
@@ -290,6 +285,9 @@ func parseGraphicFrame(dec *xml.Decoder, start xml.StartElement, rels opc.Relati
 			if t.Name.Local == "cNvPr" {
 				hidden = on(attr(t, "hidden"))
 			}
+			if t.Name.Local == "chart" {
+				chart = rels[attr(t, "id")]
+			}
 			if t.Name.Local == "tr" {
 				if row, ok := parseTableRow(dec, t, rels); ok {
 					rows = append(rows, row)
@@ -300,7 +298,10 @@ func parseGraphicFrame(dec *xml.Decoder, start xml.StartElement, rels opc.Relati
 			depth--
 		}
 	}
-	return rows, !hidden && len(rows) > 0
+	if hidden && !includeHidden {
+		return nil, opc.Relationship{}
+	}
+	return rows, chart
 }
 
 func parseTableRow(dec *xml.Decoder, start xml.StartElement, rels opc.Relationships) ([]string, bool) {
@@ -340,7 +341,7 @@ func parseTableCell(dec *xml.Decoder, start xml.StartElement, rels opc.Relations
 			depth++
 			if t.Name.Local == "p" {
 				if p, ok := parseTextParagraph(dec, t); ok {
-					parts = append(parts, p.markdown(rels, nil, mdw.TableCell))
+					parts = append(parts, p.Markdown(rels, nil, mdw.TableCell))
 				}
 				depth--
 			}
@@ -351,35 +352,12 @@ func parseTableCell(dec *xml.Decoder, start xml.StartElement, rels opc.Relations
 	return strings.Join(parts, " ")
 }
 
-// normalizeSpace collapses the zero-width and non-breaking characters
-// PowerPoint emits.
-func normalizeSpace(s string) string {
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch r {
-		case '\u00A0', '\u2007', '\u202F':
-			b.WriteRune(' ')
-		case '\u200B', '\uFEFF', '\u200C', '\u200D':
-			// zero-width characters carry no meaning in Markdown
-		case '\r', '\n', '\t', '\v':
-			b.WriteRune(' ')
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
 // parsePic decodes a p:pic element, recovering the relationship id, the alt
 // text authored on it, and its position.
 //
 // Alt text matters more here than elsewhere: a slide is often a single image
 // whose description is the only text content the deck carries.
-func parsePic(dec *xml.Decoder, start xml.StartElement) (slidePic, bool) {
+func parsePic(dec *xml.Decoder, start xml.StartElement, includeHidden bool) (slidePic, bool) {
 	var p slidePic
 	hidden := false
 	depth := 1
@@ -417,7 +395,7 @@ func parsePic(dec *xml.Decoder, start xml.StartElement) (slidePic, bool) {
 			depth--
 		}
 	}
-	return p, !hidden && (p.blip.RelID != "" || p.blip.SVGRelID != "")
+	return p, (includeHidden || !hidden) && (p.blip.RelID != "" || p.blip.SVGRelID != "")
 }
 
 // attr returns an attribute by local name, ignoring its namespace.
