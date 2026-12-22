@@ -255,7 +255,13 @@ func TestAnalyseLayoutUsesReconstructedTablesAndProseGutters(t *testing.T) {
 		tableText("2026", 10, 40, 25), tableText("14", 110, 40, 12),
 	}
 	page := pageExtraction{page: 1, items: items}
-	layout := analyseLayout([]pageExtraction{page})
+	layout, lines, err := analyseLayout(t.Context(), []pageExtraction{page}, ModeFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || lines[0].Items[0].layoutTable == nil {
+		t.Fatalf("expected one table in the reading order, got %+v", lines)
+	}
 	if !layout.IsComplex || len(layout.PagesWithTables) != 1 || layout.PagesWithTables[0] != 1 {
 		t.Fatalf("layout = %#v", layout)
 	}
@@ -371,5 +377,133 @@ func TestAdvancedReadingOrderKeepsItemsOnZoneBoundary(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("item exactly one line tolerance from a spanning level was dropped")
+	}
+}
+
+func TestAlignedAmountsKeepHeadersAndTotalsAcrossPartialRules(t *testing.T) {
+	// Only the header underline and rules above the subtotals are drawn.
+	// The amount columns are right-aligned, so their left edges vary.
+	items := []TextItem{tableText("2025", 160, 115, 20), tableText("2024", 240, 115, 20)}
+	for i, label := range []string{"Sales", "Costs", "Gross income", "Interest", "Tax", "Net income"} {
+		y := float32(100 - 15*i)
+		value, width := "7", float32(5)
+		if i%2 == 0 {
+			value, width = "(21,678.90)", 50
+		}
+		items = append(items, tableText(label, 10, y, 60), tableText(value, 180-width, y, width), tableText(value, 260-width, y, width))
+	}
+	lines := []Line{horizontalRule(0, 270, 110), horizontalRule(0, 270, 80), horizontalRule(0, 270, 35)}
+	tables := detectPageTables(items, nil, lines, 1)
+	if len(tables) != 1 {
+		t.Fatalf("got %d tables", len(tables))
+	}
+	got := tableToMarkdown(tables[0])
+	if want := "||2025|2024|\n|---|---|---|\n|Sales|(21,678.90)|(21,678.90)|\n|Costs|7|7|\n|Gross income|(21,678.90)|(21,678.90)|\n|Interest|7|7|\n|Tax|(21,678.90)|(21,678.90)|\n|Net income|7|7|\n"; got != want {
+		t.Fatalf("got:\n%swant:\n%s", got, want)
+	}
+}
+
+func TestBorderlessTightlySpacedNumericRows(t *testing.T) {
+	items := []TextItem{
+		tableText("Item", 0, 100, 20), tableText("Jan", 70, 100, 15), tableText("Feb", 140, 100, 15), tableText("Mar", 210, 100, 15),
+		tableText("A", 0, 86, 8), tableText("500", 70, 86, 20),
+		tableText("318", 70, 72, 20), tableText("721", 210, 72, 20),
+		tableText("B", 0, 58, 8), tableText("98", 140, 58, 15), tableText("91", 210, 58, 15),
+		tableText("23", 140, 44, 15), tableText("78", 210, 44, 15),
+	}
+	tables := detectPageTables(items, nil, nil, 1)
+	if len(tables) != 1 {
+		t.Fatalf("got %d tables", len(tables))
+	}
+	want := "|Item|Jan|Feb|Mar|\n|---|---|---|---|\n|A|500|||\n||318||721|\n|B||98|91|\n|||23|78|\n"
+	if got := tableToMarkdown(tables[0]); got != want {
+		t.Fatalf("got:\n%swant:\n%s", got, want)
+	}
+}
+
+func TestBorderlessDoesNotClaimParallelProse(t *testing.T) {
+	var items []TextItem
+	for _, y := range []float32{100, 85, 70, 55, 40} {
+		items = append(items, tableText("The first column has text that", 0, y, 145), tableText("The second story continues here", 175, y, 150))
+	}
+	if tables := detectPageTables(items, nil, nil, 1); len(tables) != 0 {
+		t.Fatalf("parallel prose became a table:\n%s", tableToMarkdown(tables[0]))
+	}
+}
+
+func TestClosedSingleColumnAndHeaderOnlyGrids(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		items []TextItem
+		lines []Line
+		want  string
+	}{
+		{"column", []TextItem{tableText("State", 10, 85, 25), tableText("Open", 10, 65, 20)}, []Line{
+			horizontalRule(0, 100, 100), horizontalRule(0, 100, 80), horizontalRule(0, 100, 60), verticalRule(0, 60, 100), verticalRule(100, 60, 100),
+		}, "|State|\n|---|\n|Open|\n"},
+		{"header only", []TextItem{tableText("Name", 10, 85, 20), tableText("Value", 60, 85, 22)}, []Line{
+			horizontalRule(0, 100, 100), horizontalRule(0, 100, 80), verticalRule(0, 80, 100), verticalRule(50, 80, 100), verticalRule(100, 80, 100),
+		}, "|Name|Value|\n|---|---|\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tables := detectPageTables(tc.items, nil, tc.lines, 1)
+			if len(tables) != 1 {
+				t.Fatalf("got %d tables", len(tables))
+			}
+			if got := tableToMarkdown(tables[0]); got != tc.want {
+				t.Fatalf("markdown = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewspaperColumnsWithNumbersAreNotATable(t *testing.T) {
+	for _, spacing := range []float32{156, 139} {
+		var items []TextItem
+		for i := range 12 {
+			y := 320 - float32(i)*14
+			items = append(items, tableText("the first report for 2023", 0, y, 129),
+				tableText("the second report for 2024", spacing, y, 130),
+				tableText("the third report for 2025", 2*spacing, y, 131))
+		}
+		layout, lines, err := analyseLayout(t.Context(), []pageExtraction{{page: 1, items: items}}, ModeFull)
+		if err != nil || len(layout.PagesWithTables) != 0 || len(layout.PagesWithColumns) != 1 {
+			t.Fatalf("layout = %#v, %v", layout, err)
+		}
+		if len(lines) != 36 || !strings.Contains(lines[11].Text(), "first") || !strings.Contains(lines[12].Text(), "second") || !strings.Contains(lines[24].Text(), "third") {
+			t.Fatalf("incorrect reading order in %d lines", len(lines))
+		}
+	}
+}
+
+func TestVectorArtLeavesTextTableIntact(t *testing.T) {
+	items := []TextItem{
+		tableText("Year", 10, 90, 30), tableText("Cost", 110, 90, 30),
+		tableText("2021", 10, 70, 30), tableText("42", 110, 70, 12),
+		tableText("2022", 10, 50, 30), tableText("41", 110, 50, 12),
+		tableText("2023", 10, 30, 30), tableText("40", 110, 30, 12),
+	}
+	lines := make([]Line, maxGridSegments+1)
+	for i := range lines {
+		lines[i] = horizontalRule(0, 300, float32(i)*5)
+	}
+	if segments := collectGridSegments(nil, lines, 1); len(segments) != 0 {
+		t.Fatalf("got %d segments for vector artwork", len(segments))
+	}
+	markTextDecorations(items, nil, lines, 1)
+	tables := detectPageTables(items, nil, lines, 1)
+	if len(tables) != 1 || len(tables[0].cells) != 4 || tables[0].cells[1][1].text != "42" {
+		t.Fatalf("text table lost on page with %d strokes", len(lines))
+	}
+}
+
+func TestInvoiceAddressBlocksAreNotTables(t *testing.T) {
+	items := []TextItem{
+		tableText("From:", 10, 90, 30), tableText("To:", 140, 90, 20), tableText("Ref: 123", 265, 90, 45),
+		tableText("Example Ltd", 10, 76, 70), tableText("Sample Inc", 140, 76, 65), tableText("Date: April 20", 265, 76, 70),
+		tableText("Zurich", 10, 62, 35), tableText("Basel", 140, 62, 35), tableText("Terms: 30 days", 265, 62, 75),
+	}
+	if tables := detectPageTables(items, nil, nil, 1); len(tables) != 0 {
+		t.Fatalf("address blocks became a table:\n%s", tableToMarkdown(tables[0]))
 	}
 }

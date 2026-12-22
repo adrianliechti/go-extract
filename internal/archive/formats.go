@@ -12,18 +12,23 @@ import (
 	"strings"
 )
 
-func extractZIP(data []byte, state *extractionState) error {
-	if entries, ok := declaredZIPEntries(data); ok && entries > state.limits.entries {
-		return fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, state.limits.entries)
+// OpenZIP checks the directory entry count before the standard ZIP reader
+// allocates file records and verifies the actual count afterwards.
+func OpenZIP(data []byte, maxEntries uint64) (*zip.Reader, error) {
+	if entries, ok := declaredZIPEntries(data); ok && entries > maxEntries {
+		return nil, fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, maxEntries)
 	}
 	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return fmt.Errorf("archive: open ZIP: %w", err)
+		return nil, fmt.Errorf("archive: open ZIP: %w", err)
 	}
-	if uint64(len(reader.File)) > state.limits.entries {
-		return fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, state.limits.entries)
+	if uint64(len(reader.File)) > maxEntries {
+		return nil, fmt.Errorf("%w: archive has more than %d entries", ErrResourceLimit, maxEntries)
 	}
+	return reader, nil
+}
 
+func extractZIP(reader *zip.Reader, state *extractionState) error {
 	for _, file := range reader.File {
 		if err := state.countRecord(); err != nil {
 			return err

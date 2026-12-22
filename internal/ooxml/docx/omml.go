@@ -3,6 +3,8 @@ package docx
 import (
 	"encoding/xml"
 	"strings"
+
+	"github.com/adrianliechti/go-extract/internal/latex"
 )
 
 // OMML (Office MathML) carries equations in Word documents. Extracting only
@@ -182,7 +184,7 @@ func render(nodes []mathNode) string {
 func renderNode(n *mathNode, b *strings.Builder) {
 	switch n.kind {
 	case "r", "chr":
-		b.WriteString(latexText(n.text))
+		b.WriteString(latex.Escape(n.text))
 
 	case "f": // fraction
 		b.WriteString("\\frac{" + render(n.args["num"]) + "}{" + render(n.args["den"]) + "}")
@@ -324,27 +326,5 @@ func naryOperator(chr string) string {
 	case "⋂":
 		return "\\bigcap"
 	}
-	return latexText(chr)
-}
-
-// latexText converts literal equation characters to LaTeX, mapping symbols
-// that have commands and escaping the characters LaTeX reserves.
-func latexText(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if cmd, ok := mathSymbols[r]; ok {
-			b.WriteString(cmd)
-			continue
-		}
-		switch r {
-		case '{', '}', '%', '$', '&', '#', '_':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\\':
-			b.WriteString("\\backslash ")
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return latex.Escape(chr)
 }

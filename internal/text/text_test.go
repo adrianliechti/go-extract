@@ -47,3 +47,17 @@ func TestExtractorDoesNotClaimBinaryOrUnhintedFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclaredTextEncodings(t *testing.T) {
+	for _, tc := range []struct{ name, mediaType, source, want string }{
+		{"report.txt", "text/plain; charset=windows-1252", "Z\xfcrich\r\n", "Zürich\r\n"},
+		{"report.md", "", "\xff\xfe#\x00 \x00A\x00\n\x00", "# A\n"},
+		{"report.txt", "text/plain; charset=utf-8", "\xfe\xff\x00A\x00\r\x00\n", "A\r\n"},
+		{"report.txt", "", "\ufeffHello", "\ufeffHello"},
+	} {
+		doc, err := text.NewExtractor().Extract(t.Context(), model.Input{Name: tc.name, MediaType: tc.mediaType, Data: []byte(tc.source)})
+		if err != nil || doc.Markdown != tc.want {
+			t.Errorf("%s: %#v, %v", tc.name, doc, err)
+		}
+	}
+}

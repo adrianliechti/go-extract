@@ -315,6 +315,10 @@ func (p *runProps) apply(src *runProps, toggle bool) {
 	apply(&p.Bold, src.Bold)
 	apply(&p.Italic, src.Italic)
 	apply(&p.Strike, src.Strike)
+	apply(&p.Vanish, src.Vanish)
+	if src.VertAlign != nil {
+		p.VertAlign = src.VertAlign
+	}
 	if src.RFonts != nil && src.RFonts.ASCII != "" {
 		p.RFonts = src.RFonts
 	}

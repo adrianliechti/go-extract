@@ -9,7 +9,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/abemedia/go-cfb"
 	"golang.org/x/net/html/charset"
 )
 
@@ -21,11 +20,11 @@ const (
 )
 
 func parseMSG(data []byte, opts Options) (*Message, error) {
-	r, err := cfb.NewReader(bytes.NewReader(data))
+	root, err := readCompound(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotMSG, err)
 	}
-	m, err := parseMSGStorage(r.Storage, int64(len(data)), opts, 0)
+	m, err := parseMSGStorage(root, opts, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -33,14 +32,11 @@ func parseMSG(data []byte, opts Options) (*Message, error) {
 	return m, nil
 }
 
-func parseMSGStorage(storage *cfb.Storage, maxStream int64, opts Options, depth int) (*Message, error) {
+func parseMSGStorage(storage *storage, opts Options, depth int) (*Message, error) {
 	if depth > mimeDepthLimit(opts) {
 		return nil, fmt.Errorf("%w: embedded MSG nesting exceeds %d", ErrResourceLimit, mimeDepthLimit(opts))
 	}
-	o, err := readMAPIObject(storage, true, maxStream)
-	if err != nil {
-		return nil, err
-	}
+	o := readMAPIObject(storage, true)
 	m := &Message{Format: FormatMSG}
 
 	if transport := o.string(0x007d); transport != "" {
@@ -80,7 +76,7 @@ func parseMSGStorage(storage *cfb.Storage, maxStream int64, opts Options, depth 
 		}
 	}
 
-	parseMSGRecipients(m, o, maxStream)
+	parseMSGRecipients(m, o)
 	if len(m.To) == 0 {
 		m.To = parseDisplayAddresses(o.string(0x0e04))
 	}
@@ -106,7 +102,7 @@ func parseMSGStorage(storage *cfb.Storage, maxStream int64, opts Options, depth 
 		}
 	}
 
-	attachments, err := parseMSGAttachments(o, maxStream, opts, depth)
+	attachments, err := parseMSGAttachments(o, opts, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -114,13 +110,10 @@ func parseMSGStorage(storage *cfb.Storage, maxStream int64, opts Options, depth 
 	return m, nil
 }
 
-func parseMSGRecipients(m *Message, root *mapiObject, maxStream int64) {
+func parseMSGRecipients(m *Message, root *mapiObject) {
 	hasTo, hasCC, hasBCC := len(m.To) > 0, len(m.CC) > 0, len(m.BCC) > 0
 	for _, storage := range root.childStorages("__recip_version1.0_") {
-		r, err := readMAPIObject(storage, false, maxStream)
-		if err != nil {
-			continue
-		}
+		r := readMAPIObject(storage, false)
 		name := r.string(0x3001)
 		address := firstSMTP(r.string(0x39fe), r.string(0x3003))
 		if name == "" && address == "" {
@@ -145,13 +138,10 @@ func parseMSGRecipients(m *Message, root *mapiObject, maxStream int64) {
 	}
 }
 
-func parseMSGAttachments(root *mapiObject, maxStream int64, opts Options, depth int) ([]Attachment, error) {
+func parseMSGAttachments(root *mapiObject, opts Options, depth int) ([]Attachment, error) {
 	var attachments []Attachment
 	for _, storage := range root.childStorages("__attach_version1.0_") {
-		ao, err := readMAPIObject(storage, false, maxStream)
-		if err != nil {
-			return nil, err
-		}
+		ao := readMAPIObject(storage, false)
 		method, _ := ao.integer(0x3705)
 		name := firstNonEmpty(ao.string(0x3707), ao.string(0x3704), ao.string(0x3001))
 		contentType := strings.TrimSpace(ao.string(0x370e))
@@ -169,7 +159,7 @@ func parseMSGAttachments(root *mapiObject, maxStream int64, opts Options, depth 
 		switch method {
 		case attachEmbeddedMSG:
 			if embeddedStorage := ao.childStorage("__substg1.0_3701000D"); embeddedStorage != nil {
-				embedded, err := parseMSGStorage(embeddedStorage, maxStream, opts, depth+1)
+				embedded, err := parseMSGStorage(embeddedStorage, opts, depth+1)
 				if err == nil {
 					a.Embedded = embedded
 					a.ContentType = "application/vnd.ms-outlook"

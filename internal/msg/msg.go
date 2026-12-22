@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/adrianliechti/go-extract/internal/model"
 )
 
 // Format identifies the source message format.
@@ -146,20 +148,34 @@ var (
 	ErrNotMessage    = errors.New("msg: input is not an EML or Outlook MSG message")
 	ErrNotEML        = errors.New("msg: input is not an EML message")
 	ErrNotMSG        = errors.New("msg: input is not an Outlook MSG message")
-	ErrResourceLimit = errors.New("msg: resource limit exceeded")
+	ErrResourceLimit = model.ErrResourceLimit
 )
 
 var cfbMagic = []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1}
 
 // Detect reports the format of an in-memory message.
 func Detect(data []byte) Format {
-	if len(data) >= len(cfbMagic) && bytes.Equal(data[:len(cfbMagic)], cfbMagic) {
-		return FormatMSG
+	if bytes.HasPrefix(data, cfbMagic) {
+		if hasMessageStream(data) {
+			return FormatMSG
+		}
+		return FormatUnknown
 	}
 	data = prepareEMLData(data)
+	// Avoid feeding a large, single-line HTML or binary file to ReadMessage.
+	// Mail headers always begin with a field name and a colon.
+	if i := bytes.IndexAny(data, ":\r\n"); i <= 0 || data[i] != ':' {
+		return FormatUnknown
+	}
 	m, err := mail.ReadMessage(bytes.NewReader(data))
-	if err == nil && len(m.Header) > 0 {
-		return FormatEML
+	if err == nil {
+		// A line like "Title: introduction" is valid header syntax but
+		// does not on its own identify an email.
+		for _, field := range []string{"From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "Message-ID", "Received", "Return-Path", "MIME-Version", "Content-Type"} {
+			if m.Header.Get(field) != "" {
+				return FormatEML
+			}
+		}
 	}
 	return FormatUnknown
 }

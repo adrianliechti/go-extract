@@ -18,10 +18,12 @@ type run struct {
 	RPr *runProps
 
 	// Text is the run's visible text, with tabs and breaks folded to spaces.
-	Text string
+	Text  string
+	Notes []noteRef
 
 	// Images lists every image the run anchors, in document order.
 	Images []runImage
+	Charts []string
 
 	// TxbxParas holds paragraphs from any text box the run anchors. Their
 	// content belongs to the document flow, not to this run's text.
@@ -57,8 +59,15 @@ func (r *run) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 			}
 			return true, nil
 
-		case "delText", "instrText":
-			// Deleted text and field instructions are not visible content.
+		case "footnoteReference", "endnoteReference":
+			if label := noteLabel(attr(t, "id"), t.Name.Local == "endnoteReference"); label != "" {
+				r.Notes = append(r.Notes, noteRef{before: normalizeSpace(text.String()), label: label})
+				text.Reset()
+			}
+			return true, d.Skip()
+
+		case "delText", "instrText", "del", "moveFrom", "rt":
+			// Keep the ruby base without repeating its phonetic annotation.
 			return true, d.Skip()
 
 		case "tab", "br", "cr":
@@ -86,6 +95,12 @@ func (r *run) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		case "docPr", "cNvPr":
 			pendingAlt = firstNonEmpty(attr(t, "descr"), attr(t, "title"), attr(t, "name"))
 			return false, nil
+
+		case "chart":
+			if id := attr(t, "id"); id != "" {
+				r.Charts = append(r.Charts, id)
+			}
+			return true, d.Skip()
 
 		case "blip":
 			var blip media.Blip
@@ -211,8 +226,8 @@ func normalizeSpace(s string) string {
 		switch r {
 		case '\u00A0', '\u2007', '\u202F':
 			b.WriteRune(' ')
-		case '\u200B', '\uFEFF', '\u200C', '\u200D':
-			// zero-width characters carry no meaning in Markdown
+		case '\u200B', '\uFEFF':
+			// Keep joiners and non-joiners, which affect scripts and emoji.
 		case '\r', '\n', '\t', '\v':
 			b.WriteRune(' ')
 		default:

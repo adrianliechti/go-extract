@@ -61,8 +61,8 @@ type Options struct {
 	// SlideNotes includes PowerPoint speaker notes after each slide.
 	SlideNotes bool
 
-	// IncludeHidden includes worksheets and slides marked hidden. By default,
-	// conversion follows the visible workbook or slide-show content.
+	// IncludeHidden includes hidden Word text, Excel sheets, rows, columns,
+	// drawings, PowerPoint slides and shapes.
 	IncludeHidden bool
 
 	// Archive limits may be raised for unusually large documents, up to
@@ -108,22 +108,29 @@ func ConvertFile(path string, opts Options) (*Document, error) {
 	return doc, nil
 }
 
-// Convert converts an in-memory OOXML document to Markdown.
-func Convert(data []byte, opts Options) (*Document, error) {
-	pkg, err := opc.OpenWithLimits(data, opc.Limits{
+func (opts Options) limits() opc.Limits {
+	return opc.Limits{
 		MaxArchiveEntryBytes:  opts.MaxArchiveEntryBytes,
 		MaxTotalInflatedBytes: opts.MaxTotalInflatedBytes,
 		MaxArchiveEntries:     opts.MaxArchiveEntries,
-	})
+	}
+}
+
+// Convert converts an in-memory OOXML document to Markdown.
+func Convert(data []byte, opts Options) (*Document, error) {
+	pkg, err := opc.OpenWithLimits(data, opts.limits())
 	if err != nil {
 		return nil, err
 	}
 
+	return convertPackage(pkg, opts)
+}
+
+func convertPackage(pkg *opc.Package, opts Options) (*Document, error) {
 	main, err := pkg.MainDocument()
 	if err != nil {
 		return nil, err
 	}
-
 	copts := model.Options{
 		SkipImages:    opts.SkipImages,
 		ImagePrefix:   imagePrefix(opts),
@@ -157,7 +164,11 @@ func Convert(data []byte, opts Options) (*Document, error) {
 
 // Detect reports the OOXML format of an in-memory document.
 func Detect(data []byte) (Format, error) {
-	pkg, err := opc.Open(data)
+	return detect(data, opc.Limits{})
+}
+
+func detect(data []byte, limits opc.Limits) (Format, error) {
+	pkg, err := opc.OpenWithLimits(data, limits)
 	if err != nil {
 		return FormatUnknown, err
 	}

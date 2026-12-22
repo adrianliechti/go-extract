@@ -144,18 +144,3 @@ func TestOMMLUnknownConstructKeepsText(t *testing.T) {
 		t.Errorf("got %q, want it to retain %q", got, "xyz")
 	}
 }
-
-func TestLatexTextEscaping(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"x", "x"},
-		{"50%", `50\%`},
-		{"a_b", `a\_b`},
-		{"{x}", `\{x\}`},
-		{"$", `\$`},
-	}
-	for _, tc := range tests {
-		if got := latexText(tc.in); got != tc.want {
-			t.Errorf("latexText(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}

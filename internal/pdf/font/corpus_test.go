@@ -1,19 +1,13 @@
 package font_test
 
-// This is an external test package so the pdfcpu dependency needed to pull
-// font programs out of the fixture PDFs stays a test-only concern.
-
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/adrianliechti/go-extract/internal/pdf/font"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 const fixtureDir = "../testdata/fixtures"
@@ -47,82 +41,28 @@ func collectPrograms(t *testing.T) []program {
 		}
 		data, err := os.ReadFile(filepath.Join(fixtureDir, e.Name()))
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
-
-		conf := model.NewStatelessConfiguration()
-		conf.ValidationMode = model.ValidationRelaxed
-		conf.UserPW = fixturePasswords[e.Name()]
-
-		ctx, err := pdfcpu.Read(t.Context(), bytes.NewReader(data), conf)
-		if err != nil || ctx.XRefTable.EnsurePageCount() != nil {
-			continue
+		f, err := reader.Open(t.Context(), data, fixturePasswords[e.Name()])
+		if err != nil {
+			t.Fatalf("%s: %v", e.Name(), err)
 		}
-		xt := ctx.XRefTable
-
-		for i := 1; i <= xt.PageCount; i++ {
-			d, _, _, err := xt.PageDict(t.Context(), i, false)
-			if err != nil || d == nil {
-				continue
-			}
-			res, _ := xt.DereferenceDict(d["Resources"])
-			if res == nil {
-				continue
-			}
-			fonts, _ := xt.DereferenceDict(res["Font"])
-			for _, fv := range fonts {
-				fd, _ := xt.DereferenceDict(fv)
-				if fd == nil {
-					continue
-				}
-				for _, desc := range descriptors(xt, fd) {
-					for _, key := range []string{"FontFile", "FontFile2", "FontFile3"} {
-						sd, _, err := xt.DereferenceStreamDict(desc[key])
-						if err != nil || sd == nil {
-							continue
-						}
-						if err := sd.Decode(); err != nil || len(sd.Content) == 0 {
-							continue
-						}
-						sig := key + ":" + string(sd.Content[:min(32, len(sd.Content))])
-						if seen[sig] {
-							continue
-						}
+		for _, p := range f.Pages {
+			for _, ref := range f.Dict(p.Resources["Font"]) {
+				for key, b := range f.FontPrograms(f.Dict(ref)) {
+					sig := key + ":" + string(b[:min(32, len(b))])
+					if !seen[sig] {
 						seen[sig] = true
-						out = append(out, program{e.Name(), key, sd.Content})
+						out = append(out, program{e.Name(), key, b})
 					}
 				}
 			}
 		}
-	}
-	return out
-}
-
-func descriptors(xt *model.XRefTable, fontDict types.Dict) []types.Dict {
-	var out []types.Dict
-	if fd, _ := xt.DereferenceDict(fontDict["FontDescriptor"]); fd != nil {
-		out = append(out, fd)
-	}
-	// CIDFontType0/2 keep the descriptor under DescendantFonts.
-	if arr, _ := xt.DereferenceArray(fontDict["DescendantFonts"]); arr != nil {
-		for _, e := range arr {
-			df, _ := xt.DereferenceDict(e)
-			if df == nil {
-				continue
-			}
-			if fd, _ := xt.DereferenceDict(df["FontDescriptor"]); fd != nil {
-				out = append(out, fd)
-			}
+		if err := f.Err(); err != nil {
+			t.Fatalf("%s: %v", e.Name(), err)
 		}
 	}
 	return out
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 // TestCorpusFontsParse checks that every embedded font program in the fixture

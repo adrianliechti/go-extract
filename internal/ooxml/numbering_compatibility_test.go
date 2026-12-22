@@ -66,3 +66,24 @@ func listParagraph(id string, level int, text string) string {
 func numberingPart(body string) testPackagePart {
 	return testPackagePart{name: "word/numbering.xml", text: `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` + body + `</w:numbering>`}
 }
+
+func TestDocxHeadingNumbers(t *testing.T) {
+	styles := testPackagePart{name: "word/styles.xml", text: `<w:styles xmlns:w="urn:w">
+	<w:style w:styleId="Heading2"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>
+	</w:styles>`}
+	num := numberingPart(`<w:abstractNum w:abstractNumId="0">
+	<w:lvl w:ilvl="0"><w:start w:val="4"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="Part %1."/></w:lvl>
+	<w:lvl w:ilvl="1"><w:pStyle w:val="Heading2"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2."/></w:lvl>
+	<w:lvl w:ilvl="2"><w:isLgl/><w:lvlText w:val="%1.%2.%3."/></w:lvl>
+	</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>`)
+	heading := func(level int) string {
+		return strings.Replace(listParagraph("1", level, "Section"), "<w:pPr>", fmt.Sprintf(`<w:pPr><w:outlineLvl w:val="%d"/>`, level), 1)
+	}
+	const sub = `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Sub</w:t></w:r></w:p>`
+	const unnumbered = `<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>Appendix</w:t></w:r></w:p>`
+	body := heading(0) + sub + sub + heading(2) + heading(0) + heading(2) + sub + unnumbered
+	const want = "# Part IV. Section\n\n## IV.a. Sub\n\n## IV.b. Sub\n\n### 4.2.1. Section\n\n# Part V. Section\n\n### 5.1.1. Section\n\n## V.a. Sub\n\n## Appendix\n"
+	if got := convertDocxBody(t, body, num, styles).Markdown; got != want {
+		t.Fatalf("Markdown = %q, want %q", got, want)
+	}
+}

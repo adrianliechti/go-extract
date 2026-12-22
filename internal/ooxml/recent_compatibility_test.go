@@ -34,7 +34,7 @@ func TestOfficeTextCompatibilityEndToEnd(t *testing.T) {
 		want   string
 	}{
 		{"docx", word, "7. First\n8. Second\n"},
-		{"xlsx", excel, "## Times\n\n| Value               |\n| ------------------- |\n| 12:00:00            |\n| 100                 |\n| 36:00:00            |\n| 2024-01-01          |\n| 2024-01-01 12:00:00 |\n"},
+		{"xlsx", excel, "## Times\n\n| Value |\n| --- |\n| 12\\:00\\:00 |\n| 100 |\n| 36\\:00\\:00 |\n| 2024-01-01 |\n| 2024-01-01 12\\:00\\:00 |\n"},
 	} {
 		t.Run(tc.format, func(t *testing.T) {
 			data := buildOOXML(t, tc.parts)
@@ -63,7 +63,7 @@ func TestOfficeTextCompatibilityEndToEnd(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if string(doc.Format) != tc.format || renderGFM(t, doc.Markdown) != renderGFM(t, tc.want) {
+					if string(doc.Format) != tc.format || doc.Markdown != tc.want {
 						t.Fatalf("format=%q Markdown=%q, want %q", doc.Format, doc.Markdown, tc.want)
 					}
 				})

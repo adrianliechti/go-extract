@@ -107,6 +107,8 @@ func mediaTypeForName(name string) string {
 		return "application/x-tar"
 	case ".gz", ".gzip", ".tgz":
 		return "application/gzip"
+	case ".epub":
+		return "application/epub+zip"
 	case ".pdf":
 		return "application/pdf"
 	case ".html", ".htm":
@@ -123,6 +125,16 @@ func mediaTypeForName(name string) string {
 		return "text/plain; charset=utf-8"
 	case ".md", ".markdown", ".mdown", ".mkd", ".mkdn":
 		return "text/markdown; charset=utf-8"
+	case ".csv":
+		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
+	case ".odt":
+		return "application/vnd.oasis.opendocument.text"
+	case ".ods":
+		return "application/vnd.oasis.opendocument.spreadsheet"
+	case ".odp":
+		return "application/vnd.oasis.opendocument.presentation"
 	case ".docx":
 		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	case ".docm":

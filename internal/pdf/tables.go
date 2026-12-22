@@ -1,7 +1,9 @@
 package pdf
 
 import (
+	"cmp"
 	"html"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,8 +42,9 @@ type gridSegment struct {
 }
 
 type borderlessVisualRow struct {
-	y       float32
+	y, font float32
 	indices []int
+	gaps    []borderlessGap
 }
 
 type borderlessGap struct{ lo, hi float32 }
@@ -51,18 +54,30 @@ func (s gridSegment) length() float32 { return s.hi - s.lo }
 // detectPageTables runs strong vector-grid detection first, then an alignment
 // fallback on text not claimed by a physical grid.
 func detectPageTables(items []TextItem, rects []Rect, lines []Line, page uint32) []*detectedTable {
-	segments := collectGridSegments(rects, lines, page)
-	candidates := physicalTableCandidates(items, segments, page)
-	candidates = append(candidates, sparseRuleTableCandidates(items, segments, page)...)
-	tables := selectAndNestTables(candidates, items)
-
-	claimed := make(map[int]bool)
-	for _, table := range tables {
-		for _, index := range table.itemIndices {
-			claimed[index] = true
+	if len(items) < 2 {
+		return nil
+	}
+	indices := make([]int, 0, len(items))
+	for i := range items {
+		if items[i].Page == page && items[i].Type.Kind == KindText && trimSpace(items[i].Text) != "" {
+			indices = append(indices, i)
 		}
 	}
-	for _, table := range detectBorderlessTables(items, page, claimed) {
+	rows := makeBorderlessVisualRows(items, indices)
+	segments := collectGridSegments(rects, lines, page)
+	candidates := physicalTableCandidates(items, segments, page)
+	candidates = append(candidates, alignedNumericTables(items, rows, page)...)
+	candidates = append(candidates, sparseRuleTableCandidates(items, segments, page)...)
+	claimed := make([]bool, len(items))
+	tables := selectAndNestTables(candidates, items, claimed)
+
+	// Reuse the same baselines and gutters on plain text pages. Only
+	// regroup when a higher-confidence table has claimed some of the text.
+	if len(tables) > 0 {
+		indices = slices.DeleteFunc(indices, func(i int) bool { return claimed[i] })
+		rows = makeBorderlessVisualRows(items, indices)
+	}
+	for _, table := range detectBorderlessTables(items, rows, page) {
 		if tableOverlapsClaimed(table, claimed) {
 			continue
 		}
@@ -81,7 +96,15 @@ func detectPageTables(items []TextItem, rects []Rect, lines []Line, page uint32)
 	return tables
 }
 
+// Pairwise geometry checks are useful for tables, but can dominate extraction
+// on maps or vector art. A 100 by 25 cell grid needs only 127 merged rules.
+// On busier pages keep the text-based detectors and skip vector evidence.
+const maxGridSegments = 4096
+
 func collectGridSegments(rects []Rect, lines []Line, page uint32) []gridSegment {
+	if len(rects)+len(lines) > 4*maxGridSegments {
+		return nil
+	}
 	var raw []gridSegment
 	for _, line := range lines {
 		if line.Page != page {
@@ -131,7 +154,7 @@ func collectGridSegments(rects []Rect, lines []Line, page uint32) []gridSegment 
 		medianW, medianH := medianFloat32(widths), medianFloat32(heights)
 		for _, box := range boxes {
 			repeatedEvidence := len(boxes) >= 4 && !(medianW > 0 && box.w > medianW*10 || medianH > 0 && box.h > medianH*15)
-			if !repeatedEvidence && !boxEnclosesGridRules(box, raw) {
+			if !repeatedEvidence && (len(raw) > maxGridSegments || !boxEnclosesGridRules(box, raw)) {
 				continue
 			}
 			raw = append(raw,
@@ -142,11 +165,15 @@ func collectGridSegments(rects []Rect, lines []Line, page uint32) []gridSegment 
 			)
 		}
 	}
-	return mergeCollinearSegments(raw, 2.5, 3.0)
+	segments := mergeCollinearSegments(raw, 2.5, 3.0)
+	if len(segments) > maxGridSegments {
+		return nil
+	}
+	return segments
 }
 
 func boxEnclosesGridRules(box struct{ x, y, w, h float32 }, segments []gridSegment) bool {
-	var vertical, horizontal []float32
+	minX, maxX, minY, maxY := box.x+box.w, box.x, box.y+box.h, box.y
 	for _, segment := range segments {
 		if segment.horizontal {
 			if segment.pos <= box.y+2 || segment.pos >= box.y+box.h-2 {
@@ -154,7 +181,7 @@ func boxEnclosesGridRules(box struct{ x, y, w, h float32 }, segments []gridSegme
 			}
 			overlap := minF32(segment.hi, box.x+box.w) - maxF32(segment.lo, box.x)
 			if overlap >= box.w*.55 {
-				horizontal = append(horizontal, segment.pos)
+				minY, maxY = min(minY, segment.pos), max(maxY, segment.pos)
 			}
 			continue
 		}
@@ -163,10 +190,10 @@ func boxEnclosesGridRules(box struct{ x, y, w, h float32 }, segments []gridSegme
 		}
 		overlap := minF32(segment.hi, box.y+box.h) - maxF32(segment.lo, box.y)
 		if overlap >= box.h*.55 {
-			vertical = append(vertical, segment.pos)
+			minX, maxX = min(minX, segment.pos), max(maxX, segment.pos)
 		}
 	}
-	return len(snapTableEdges(vertical, 3)) >= 2 && len(snapTableEdges(horizontal, 3)) >= 2
+	return maxX-minX > 3 && maxY-minY > 3
 }
 
 func mergeCollinearSegments(segments []gridSegment, posTolerance, gapTolerance float32) []gridSegment {
@@ -180,7 +207,7 @@ func mergeCollinearSegments(segments []gridSegment, posTolerance, gapTolerance f
 		return segments[i].lo < segments[j].lo
 	})
 
-	var out []gridSegment
+	out := segments[:0]
 	for start := 0; start < len(segments); {
 		end := start + 1
 		posSum := segments[start].pos
@@ -188,8 +215,8 @@ func mergeCollinearSegments(segments []gridSegment, posTolerance, gapTolerance f
 			posSum += segments[end].pos
 			end++
 		}
-		group := append([]gridSegment(nil), segments[start:end]...)
-		sort.Slice(group, func(i, j int) bool { return group[i].lo < group[j].lo })
+		group := segments[start:end]
+		slices.SortFunc(group, func(a, b gridSegment) int { return cmp.Compare(a.lo, b.lo) })
 		pos := posSum / float32(len(group))
 		cur := gridSegment{horizontal: group[0].horizontal, boxEdge: group[0].boxEdge, pos: pos, lo: group[0].lo, hi: group[0].hi}
 		for _, next := range group[1:] {
@@ -208,7 +235,7 @@ func mergeCollinearSegments(segments []gridSegment, posTolerance, gapTolerance f
 }
 
 func physicalTableCandidates(items []TextItem, segments []gridSegment, page uint32) []*detectedTable {
-	if len(segments) < 6 {
+	if len(segments) < 5 {
 		return nil
 	}
 	parent := make([]int, len(segments))
@@ -340,7 +367,7 @@ func sparseRuleTableCandidates(items []TextItem, segments []gridSegment, page ui
 			if table == nil {
 				table = buildTableFromEdges(items, colEdges, candidateRows, page, true)
 			}
-			if table != nil && tableCellDensity(table.cells) >= .38 && tableContentLooksDataLike(table.cells) {
+			if table != nil && len(table.itemIndices) >= 4 && tableCellDensity(table.cells) >= .38 && tableContentLooksDataLike(table.cells) {
 				if table.confidence == 0 {
 					table.confidence = .70 + .15*tableCellDensity(table.cells)
 				}
@@ -357,11 +384,11 @@ func alignedSparseRuleTable(items []TextItem, bands [][]int, x1, x2 float32, rul
 	for _, band := range bands {
 		indices = append(indices, band...)
 	}
-	rows, rowGaps, _ := makeBorderlessVisualRows(items, uniqueSortedInts(indices))
+	rows := makeBorderlessVisualRows(items, uniqueSortedInts(indices))
 	if len(rows) < 3 {
 		return nil
 	}
-	table := borderlessTableForRows(items, rows, rowGaps, page)
+	table := borderlessTableForRows(items, rows, page)
 	if table == nil {
 		return nil
 	}
@@ -493,7 +520,7 @@ func tableFromSegmentGroup(items []TextItem, segments []gridSegment, page uint32
 		}
 	}
 	width, height := maxX-minX, maxY-minY
-	if len(h) < 3 || len(v) < 3 || width < 30 || height < 15 {
+	if len(h) < 2 || len(v) < 2 || width < 30 || height < 12 {
 		return nil
 	}
 
@@ -526,15 +553,39 @@ func tableFromSegmentGroup(items []TextItem, segments []gridSegment, page uint32
 	}
 	xs = snapTableEdges(xs, 3)
 	ys = snapTableEdges(ys, 3)
-	if len(xs) < 3 || len(ys) < 3 || len(xs) > 26 || len(ys) > 101 {
+	if len(xs) < 2 || len(ys) < 2 || len(xs)+len(ys) < 5 || len(xs) > 26 || len(ys) > 101 {
 		return nil
 	}
 	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
 	sort.Slice(ys, func(i, j int) bool { return ys[i] > ys[j] })
+	// A single row or column is easily confused with decorative boxes.
+	// Accept it only when every axis is an explicit, full-length rule.
+	if len(xs) == 2 || len(ys) == 2 {
+		for _, segment := range segments {
+			span := height
+			if segment.horizontal {
+				span = width
+			}
+			if segment.boxEdge || segment.length() < span-3 {
+				return nil
+			}
+		}
+	}
 	table := buildTableFromEdges(items, xs, ys, page, true)
 	if table != nil {
 		inferMergedTableCells(table, segments, items)
-		table.confidence = .85 + .15*tableCellDensity(table.cells)
+		table.confidence = .90 + .10*tableCellDensity(table.cells)
+		// Adjacent shaded rows can look like an isolated two-row grid
+		// at the head of a much longer, alternately shaded invoice.
+		if len(ys) == 3 && !tableRequiresHTML(table) {
+			onlyFills := true
+			for _, edge := range v {
+				onlyFills = onlyFills && edge.boxEdge
+			}
+			if onlyFills {
+				table.confidence = .87
+			}
+		}
 	}
 	return table
 }
@@ -641,10 +692,15 @@ func tableBoundaryCovers(segments []gridSegment, horizontal bool, position, poin
 }
 
 func buildTableFromEdges(items []TextItem, colEdges, rowEdges []float32, page uint32, strongGeometry bool) *detectedTable {
-	if len(colEdges) < 2 || len(rowEdges) < 3 {
+	if len(colEdges) < 2 || len(rowEdges) < 2 || !strongGeometry && len(rowEdges) < 3 {
 		return nil
 	}
 	rows, cols := len(rowEdges)-1, len(colEdges)-1
+	// A sparse alignment hypothesis must not allocate a dense grid
+	// proportional to every text operation on an unusually tall page.
+	if rows > 4096 || cols > 25 {
+		return nil
+	}
 	cells := make([][]tableCell, rows)
 	for r := range cells {
 		cells[r] = make([]tableCell, cols)
@@ -659,40 +715,16 @@ func buildTableFromEdges(items []TextItem, colEdges, rowEdges []float32, page ui
 		if item.Width <= 0 {
 			cx = item.X
 		}
-		col, row := -1, -1
-		for c := 0; c < cols; c++ {
-			left, right := colEdges[c], colEdges[c+1]
-			if c == 0 {
-				left -= 2
-			}
-			if c == cols-1 {
-				right += 2
-			}
-			// Tolerance belongs only on the table's outer boundary. Applying
-			// it to both sides of every internal edge creates overlapping
-			// cells and assigns text just right of an edge to the left cell.
-			if cx >= left && (cx < right || c == cols-1 && cx <= right) {
-				col = c
-				break
-			}
+		// Only the outer edges get a two-point tolerance. Text exactly on
+		// an internal edge belongs to the cell on the right or below.
+		if !(cx >= colEdges[0]-2 && cx <= colEdges[cols]+2 &&
+			item.Y <= rowEdges[0]+2 && item.Y >= rowEdges[rows]-2) {
+			continue
 		}
-		for r := 0; r < rows; r++ {
-			top, bottom := rowEdges[r], rowEdges[r+1]
-			if r == 0 {
-				top += 2
-			}
-			if r == rows-1 {
-				bottom -= 2
-			}
-			if item.Y <= top && (item.Y > bottom || r == rows-1 && item.Y >= bottom) {
-				row = r
-				break
-			}
-		}
-		if row >= 0 && col >= 0 {
-			cells[row][col].itemIndices = append(cells[row][col].itemIndices, index)
-			claimed = append(claimed, index)
-		}
+		col := sort.Search(cols-1, func(c int) bool { return cx < colEdges[c+1] })
+		row := sort.Search(rows-1, func(r int) bool { return item.Y > rowEdges[r+1] })
+		cells[row][col].itemIndices = append(cells[row][col].itemIndices, index)
+		claimed = append(claimed, index)
 	}
 	for r := range cells {
 		for c := range cells[r] {
@@ -725,7 +757,11 @@ func buildTableFromEdges(items []TextItem, colEdges, rowEdges []float32, page ui
 	if cols == 1 && strongGeometry {
 		minimumContentColumns = 1
 	}
-	if nonEmptyRows < 2 || contentColumns < minimumContentColumns || len(claimed) < 4 {
+	if strongGeometry && (rows == 1 || cols == 1) {
+		if nonEmptyCells < 2 || nonEmptyCells*2 < rows*cols || len(claimed) != nonEmptyCells {
+			return nil
+		}
+	} else if nonEmptyRows < 2 || contentColumns < minimumContentColumns || len(claimed) < 4 {
 		return nil
 	}
 	density := float32(nonEmptyCells) / float32(rows*cols)
@@ -740,7 +776,6 @@ func buildTableFromEdges(items []TextItem, colEdges, rowEdges []float32, page ui
 		return nil
 	}
 
-	claimed = uniqueSortedInts(claimed)
 	return &detectedTable{
 		page: page, colEdges: colEdges, rowEdges: rowEdges, cells: cells, itemIndices: claimed,
 		x1: colEdges[0], x2: colEdges[len(colEdges)-1], yTop: rowEdges[0], yBot: rowEdges[len(rowEdges)-1],
@@ -748,6 +783,12 @@ func buildTableFromEdges(items []TextItem, colEdges, rowEdges []float32, page ui
 }
 
 func joinTableCellItems(items []TextItem, indices []int) string {
+	switch len(indices) {
+	case 0:
+		return ""
+	case 1:
+		return normalizeTableCellText(items[indices[0]].Text)
+	}
 	indices = append([]int(nil), indices...)
 	sort.SliceStable(indices, func(i, j int) bool {
 		a, b := items[indices[i]], items[indices[j]]
@@ -766,6 +807,10 @@ func joinTableCellItems(items []TextItem, indices []int) string {
 }
 
 func normalizeTableCellText(text string) string {
+	text = strings.TrimSpace(text)
+	if strings.IndexFunc(text, unicode.IsSpace) < 0 {
+		return text
+	}
 	text = strings.Join(strings.Fields(text), " ")
 	for _, pair := range [][2]string{{"( ", "("}, {"[ ", "["}, {"{ ", "{"}, {" )", ")"}, {" ]", "]"}, {" }", "}"}} {
 		text = strings.ReplaceAll(text, pair[0], pair[1])
@@ -773,7 +818,7 @@ func normalizeTableCellText(text string) string {
 	return text
 }
 
-func selectAndNestTables(candidates []*detectedTable, items []TextItem) []*detectedTable {
+func selectAndNestTables(candidates []*detectedTable, items []TextItem, claimed []bool) []*detectedTable {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -832,15 +877,8 @@ func selectAndNestTables(candidates []*detectedTable, items []TextItem) []*detec
 		return tableArea(roots[i]) < tableArea(roots[j])
 	})
 	var selected []*detectedTable
-	claimed := map[int]bool{}
 	for _, table := range roots {
-		overlap := 0
-		for _, index := range table.itemIndices {
-			if claimed[index] {
-				overlap++
-			}
-		}
-		if overlap > len(table.itemIndices)/3 {
+		if tableOverlapsClaimed(table, claimed) {
 			continue
 		}
 		selected = append(selected, table)
@@ -874,7 +912,7 @@ func tableArea(table *detectedTable) float32 {
 	return maxF32(table.x2-table.x1, 0) * maxF32(table.yTop-table.yBot, 0)
 }
 
-func tableOverlapsClaimed(table *detectedTable, claimed map[int]bool) bool {
+func tableOverlapsClaimed(table *detectedTable, claimed []bool) bool {
 	for _, index := range table.itemIndices {
 		if claimed[index] {
 			return true
@@ -886,18 +924,10 @@ func tableOverlapsClaimed(table *detectedTable, claimed map[int]bool) bool {
 // detectBorderlessTables finds consecutive visual rows with stable whitespace
 // separators. It intentionally demands data-like content, which prevents a
 // normal pair of prose columns from becoming a table.
-func detectBorderlessTables(items []TextItem, page uint32, blocked map[int]bool) []*detectedTable {
-	var indices []int
-	for i, item := range items {
-		if item.Page == page && !blocked[i] && item.Type.Kind == KindText && trimSpace(item.Text) != "" {
-			indices = append(indices, i)
-		}
-	}
-	rows, rowGaps, anchor := makeBorderlessVisualRows(items, indices)
-
+func detectBorderlessTables(items []TextItem, rows []borderlessVisualRow, page uint32) []*detectedTable {
 	var tables []*detectedTable
 	for start := 0; start < len(rows); {
-		for start < len(rows) && !anchor[start] {
+		for start < len(rows) && len(rows[start].gaps) == 0 {
 			start++
 		}
 		if start >= len(rows) {
@@ -907,17 +937,17 @@ func detectBorderlessTables(items []TextItem, page uint32, blocked map[int]bool)
 		anchorCount := 1
 		for end < len(rows) {
 			gapY := rows[end-1].y - rows[end].y
-			fontScale := borderlessRowFontScale(items, rows[end-1], rows[end])
+			fontScale := max(rows[end-1].font, rows[end].font)
 			if gapY > maxF32(26, fontScale*2.6) {
 				break
 			}
-			if anchor[end] {
+			if len(rows[end].gaps) > 0 {
 				anchorCount++
 			}
 			end++
 		}
 		if anchorCount >= 3 {
-			if table := borderlessTableForRows(items, rows[start:end], rowGaps[start:end], page); table != nil {
+			if table := borderlessTableForRows(items, rows[start:end], page); table != nil {
 				tables = append(tables, table)
 			}
 		}
@@ -926,57 +956,43 @@ func detectBorderlessTables(items []TextItem, page uint32, blocked map[int]bool)
 	return tables
 }
 
-func makeBorderlessVisualRows(items []TextItem, indices []int) ([]borderlessVisualRow, [][]borderlessGap, []bool) {
-	sort.SliceStable(indices, func(i, j int) bool {
-		a, b := items[indices[i]], items[indices[j]]
-		if absF32(a.Y-b.Y) > 2.5 {
-			return a.Y > b.Y
-		}
-		return a.X < b.X
-	})
-	var rows []borderlessVisualRow
-	for _, index := range indices {
-		item := &items[index]
-		if len(rows) == 0 || absF32(rows[len(rows)-1].y-item.Y) > 3 {
-			rows = append(rows, borderlessVisualRow{y: item.Y, indices: []int{index}})
-		} else {
-			rows[len(rows)-1].indices = append(rows[len(rows)-1].indices, index)
-		}
-	}
-
-	rowGaps := make([][]borderlessGap, len(rows))
-	anchor := make([]bool, len(rows))
-	for r := range rows {
-		sort.SliceStable(rows[r].indices, func(i, j int) bool { return items[rows[r].indices[i]].X < items[rows[r].indices[j]].X })
-		for i := 1; i < len(rows[r].indices); i++ {
-			left, right := &items[rows[r].indices[i-1]], &items[rows[r].indices[i]]
-			lo, hi := left.X+maxF32(left.Width, 0), right.X
-			if hi-lo >= maxF32(maxF32(left.FontSize, right.FontSize)*1.2, 12) {
-				rowGaps[r] = append(rowGaps[r], borderlessGap{lo, hi})
-			}
-		}
-		anchor[r] = len(rowGaps[r]) > 0
-	}
-	return rows, rowGaps, anchor
-}
-
-func borderlessRowFontScale(items []TextItem, a, b borderlessVisualRow) float32 {
-	fontScale := float32(0)
-	for _, row := range []borderlessVisualRow{a, b} {
-		for _, index := range row.indices {
-			fontScale = maxF32(fontScale, items[index].FontSize)
-		}
-	}
-	return fontScale
-}
-
-func borderlessTableForRows(items []TextItem, rows []borderlessVisualRow, rowGaps [][]borderlessGap, page uint32) *detectedTable {
-	if len(rows) < 3 || len(rows) != len(rowGaps) {
+func makeBorderlessVisualRows(items []TextItem, indices []int) []borderlessVisualRow {
+	if len(indices) < 3 {
 		return nil
 	}
+	// First group by baseline, then order each row by X. Using a
+	// tolerance in the sort comparator would make it non-transitive.
+	slices.SortStableFunc(indices, func(a, b int) int { return cmp.Compare(items[b].Y, items[a].Y) })
+	var rows []borderlessVisualRow
+	for len(indices) > 0 {
+		row := borderlessVisualRow{y: items[indices[0]].Y}
+		end := 1
+		for end < len(indices) && absF32(row.y-items[indices[end]].Y) <= lineYTolerance {
+			end++
+		}
+		row.indices, indices = indices[:end:end], indices[end:]
+		slices.SortStableFunc(row.indices, func(a, b int) int { return cmp.Compare(items[a].X, items[b].X) })
+		for i, index := range row.indices {
+			right := &items[index]
+			row.font = max(row.font, right.FontSize)
+			if i == 0 {
+				continue
+			}
+			left := &items[row.indices[i-1]]
+			lo, hi := left.X+maxF32(left.Width, 0), right.X
+			if hi-lo >= maxF32(maxF32(left.FontSize, right.FontSize)*1.2, 12) {
+				row.gaps = append(row.gaps, borderlessGap{lo, hi})
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func borderlessTableForRows(items []TextItem, rows []borderlessVisualRow, page uint32) *detectedTable {
 	anchors := 0
-	for _, gaps := range rowGaps {
-		if len(gaps) > 0 {
+	for _, row := range rows {
+		if len(row.gaps) > 0 {
 			anchors++
 		}
 	}
@@ -987,45 +1003,42 @@ func borderlessTableForRows(items []TextItem, rows []borderlessVisualRow, rowGap
 	// Cluster the midpoint of each whitespace separator. A real column gap is
 	// repeated down the table; incidental word gaps are not.
 	var midpoints []float32
-	for _, gaps := range rowGaps {
-		for _, gap := range gaps {
+	for _, row := range rows {
+		for _, gap := range row.gaps {
 			midpoints = append(midpoints, (gap.lo+gap.hi)/2)
 		}
 	}
 	midpoints = snapTableEdges(midpoints, 12)
-	type supportedSeparator struct {
-		x       float32
-		support int
-	}
-	var separators []supportedSeparator
-	minimumSupport := max(3, (anchors*3+4)/5)
-	for _, x := range midpoints {
-		support := 0
-		for _, gaps := range rowGaps {
-			for _, gap := range gaps {
-				if x >= gap.lo-2 && x <= gap.hi+2 {
-					support++
-					break
-				}
+	// Count support by range, once per row. The gaps are left to right
+	// and the snapped midpoints are sorted as well.
+	support := make([]int, len(midpoints)+1)
+	for _, row := range rows {
+		last := 0
+		for _, gap := range row.gaps {
+			first, _ := slices.BinarySearch(midpoints, gap.lo-2)
+			first = max(first, last)
+			last = sort.Search(len(midpoints), func(i int) bool { return midpoints[i] > gap.hi+2 })
+			if first < last {
+				support[first]++
+				support[last]--
 			}
 		}
-		if support >= minimumSupport {
-			separators = append(separators, supportedSeparator{x, support})
-		}
 	}
-	if len(separators) == 0 {
-		return nil
-	}
-	sort.Slice(separators, func(i, j int) bool { return separators[i].x < separators[j].x })
+	minimumSupport := max(3, (anchors*3+4)/5)
 	var xs []float32
-	for _, separator := range separators {
-		if len(xs) == 0 || separator.x-xs[len(xs)-1] > 18 {
-			xs = append(xs, separator.x)
-		} else if separator.support > 0 {
-			xs[len(xs)-1] = (xs[len(xs)-1] + separator.x) / 2
+	count := 0
+	for i, x := range midpoints {
+		count += support[i]
+		if count < minimumSupport {
+			continue
+		}
+		if len(xs) == 0 || x-xs[len(xs)-1] > 18 {
+			xs = append(xs, x)
+		} else {
+			xs[len(xs)-1] = (xs[len(xs)-1] + x) / 2
 		}
 	}
-	if len(xs) > 24 {
+	if len(xs) == 0 || len(xs) > 24 {
 		return nil
 	}
 
@@ -1067,12 +1080,7 @@ func borderlessTableForRows(items []TextItem, rows []borderlessVisualRow, rowGap
 		return nil
 	}
 
-	rowEdges := make([]float32, 0, len(rows)+1)
-	rowEdges = append(rowEdges, rows[0].y+maxFont*.8)
-	for i := 1; i < len(rows); i++ {
-		rowEdges = append(rowEdges, (rows[i-1].y+rows[i].y)/2)
-	}
-	rowEdges = append(rowEdges, rows[len(rows)-1].y-maxFont*.7)
+	rowEdges := visualRowEdges(rows, maxFont)
 	table := buildTableFromEdges(items, colEdges, rowEdges, page, false)
 	if table == nil {
 		return nil
@@ -1084,6 +1092,16 @@ func borderlessTableForRows(items []TextItem, rows []borderlessVisualRow, rowGap
 	collapseBorderlessContinuationRows(table, items)
 	table.confidence = .55 + .25*tableCellDensity(table.cells)
 	return table
+}
+
+func visualRowEdges(rows []borderlessVisualRow, maxFont float32) []float32 {
+	rowEdges := make([]float32, 0, len(rows)+1)
+	rowEdges = append(rowEdges, rows[0].y+maxFont*.8)
+	for i := 1; i < len(rows); i++ {
+		rowEdges = append(rowEdges, (rows[i-1].y+rows[i].y)/2)
+	}
+	rowEdges = append(rowEdges, rows[len(rows)-1].y-maxFont*.7)
+	return rowEdges
 }
 
 func pruneEmptyBorderlessColumns(table *detectedTable) {
@@ -1434,27 +1452,53 @@ func uniqueSortedInts(values []int) []int {
 }
 
 func tableContentLooksDataLike(cells [][]tableCell) bool {
-	var total, numeric, compact, prose int
-	for _, row := range cells {
-		for _, cell := range row {
+	if len(cells) == 0 {
+		return false
+	}
+	var total, numeric, compact, prose, continuations, labeled int
+	labels := make(map[string]bool)
+	for r, row := range cells {
+		for c, cell := range row {
 			text := trimSpace(cell.text)
 			if text == "" {
 				continue
 			}
 			total++
-			words := strings.Fields(text)
-			if len(words) <= 4 {
+			if name, value, ok := strings.Cut(text, ": "); ok && value != "" && strings.IndexFunc(name, unicode.IsLetter) >= 0 {
+				labeled++
+				labels[name] = true
+			}
+			words := len(strings.Fields(text))
+			if words <= 4 {
 				compact++
 			}
-			if len(words) >= 9 && endsSentence(text) {
+			if words >= 9 && endsSentence(text) {
 				prose++
 			}
 			if strings.IndexFunc(text, unicode.IsDigit) >= 0 {
 				numeric++
 			}
+			// Parallel prose also has regular gutters and can contain many
+			// dates. Look for sentences continuing down the same column.
+			if r > 0 && words >= 3 {
+				prev := cells[r-1][c].text
+				first, _ := firstRune(text)
+				if prev != "" && !endsSentence(prev) && unicode.IsLower(first) {
+					continuations++
+				}
+			}
 		}
 	}
-	if total == 0 {
+	// Invoices often place a stack of individually labeled values beside
+	// the mailing addresses. Each value belongs to its own label, even
+	// when the lines happen to align across the page.
+	if len(labels) >= 3 && labeled*4 >= total {
+		return false
+	}
+	if total == 0 || continuations >= 4 && continuations*4 >= total && compact*3 < total*2 {
+		return false
+	}
+	if len(cells[0]) == 2 && numeric*5 < total && compact*2 < total {
 		return false
 	}
 	return numeric*5 >= total || compact*2 >= total || prose*3 < total*2

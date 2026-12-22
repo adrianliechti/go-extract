@@ -89,5 +89,5 @@ func parseShapeFixture(t *testing.T, input string) (shape, bool) {
 	if !ok {
 		t.Fatal("fixture does not start with an element")
 	}
-	return parseShape(dec, start)
+	return parseShape(dec, start, false)
 }

@@ -1,7 +1,10 @@
 package msg
 
 import (
+	"bytes"
 	"context"
+	"mime"
+	"path/filepath"
 	"strings"
 
 	"github.com/adrianliechti/go-extract/internal/model"
@@ -27,6 +30,24 @@ func NewFormatExtractor(format Format, opts Options) *Extractor {
 
 // Supports reports whether input is a message in the configured format.
 func (e *Extractor) Supports(input model.Input) bool {
+	if e.Only == FormatMSG {
+		return bytes.HasPrefix(input.Data, cfbMagic) && hasMessageStream(input.Data)
+	}
+	if e.Only == FormatEML {
+		mediaType, _, _ := mime.ParseMediaType(input.MediaType)
+		switch mediaType {
+		case "text/html", "application/xhtml+xml":
+			return false
+		case "message/rfc822":
+			return true
+		}
+		switch strings.ToLower(filepath.Ext(input.Name)) {
+		case ".html", ".htm", ".xhtml":
+			return false
+		case ".eml":
+			return true
+		}
+	}
 	format := Detect(input.Data)
 	if e.Only == FormatUnknown {
 		return format != FormatUnknown

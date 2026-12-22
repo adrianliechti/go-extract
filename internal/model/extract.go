@@ -16,13 +16,19 @@ const (
 	FormatDOCX     Format = "docx"
 	FormatXLSX     Format = "xlsx"
 	FormatPPTX     Format = "pptx"
+	FormatODT      Format = "odt"
+	FormatODS      Format = "ods"
+	FormatODP      Format = "odp"
 	FormatRTF      Format = "rtf"
 	FormatZIP      Format = "zip"
 	FormatTAR      Format = "tar"
 	FormatGZIP     Format = "gzip"
 	FormatText     Format = "text"
 	FormatMarkdown Format = "markdown"
+	FormatCSV      Format = "csv"
+	FormatTSV      Format = "tsv"
 	FormatHTML     Format = "html"
+	FormatEPUB     Format = "epub"
 	FormatEML      Format = "eml"
 	FormatMSG      Format = "msg"
 )
@@ -76,5 +82,8 @@ type Extractor interface {
 // ErrUnsupportedFormat means no registered extractor recognizes an input.
 var ErrUnsupportedFormat = errors.New("extract: unsupported document format")
 
-// ErrResourceLimit means a recursive extraction safety limit was reached.
+// ErrResourceLimit means an extraction safety limit was reached.
 var ErrResourceLimit = errors.New("extract: resource limit exceeded")
+
+// ErrEncrypted means a protected document could not be opened.
+var ErrEncrypted = errors.New("extract: document is encrypted")

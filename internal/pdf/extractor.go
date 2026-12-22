@@ -1,7 +1,6 @@
 package pdf
 
 import (
-	"bytes"
 	"context"
 	"strconv"
 	"strings"
@@ -21,11 +20,7 @@ func NewExtractor(opts Options) *Extractor {
 
 // Supports reports whether input has a PDF header near its beginning.
 func (e *Extractor) Supports(input model.Input) bool {
-	head := input.Data
-	if len(head) > 1024 {
-		head = head[:1024]
-	}
-	return bytes.Contains(head, []byte("%PDF-"))
+	return looksLikePDF(input.Data)
 }
 
 // Extract processes a PDF into a format-neutral document.
@@ -49,13 +44,23 @@ func (e *Extractor) Extract(ctx context.Context, input model.Input) (*model.Docu
 	if result.Title != "" {
 		metadata["title"] = result.Title
 	}
-	if len(result.PagesNeedingOCR) > 0 {
-		pages := make([]string, len(result.PagesNeedingOCR))
-		for i, page := range result.PagesNeedingOCR {
+	if result.HasEncodingIssues {
+		metadata["has_encoding_issues"] = "true"
+	}
+	setPages := func(key string, numbers []uint32) {
+		if len(numbers) == 0 {
+			return
+		}
+		pages := make([]string, len(numbers))
+		for i, page := range numbers {
 			pages[i] = strconv.FormatUint(uint64(page), 10)
 		}
-		metadata["pages_needing_ocr"] = strings.Join(pages, ",")
+		metadata[key] = strings.Join(pages, ",")
 	}
+	setPages("pages_needing_ocr", result.PagesNeedingOCR)
+	setPages("pages_using_embedded_ocr", result.PagesUsingEmbeddedOCR)
+	setPages("pages_with_tables", result.Layout.PagesWithTables)
+	setPages("pages_with_columns", result.Layout.PagesWithColumns)
 
 	return &model.Document{
 		Name:      input.Name,

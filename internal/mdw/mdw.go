@@ -1,13 +1,16 @@
 // Package mdw builds Markdown output. It centralises block spacing, inline
-// escaping and GFM table rendering so all three converters emit consistent
+// escaping and GFM table rendering so converters emit consistent
 // Markdown.
 package mdw
 
 import (
 	"fmt"
+	"iter"
+	"slices"
+	"strconv"
 	"strings"
 
-	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
+	"github.com/adrianliechti/go-extract/internal/model"
 )
 
 // Writer accumulates Markdown, managing blank lines between blocks so callers
@@ -26,13 +29,20 @@ type Writer struct {
 	listPending bool
 }
 
-// maxOutputBytes is a fixed internal ceiling on generated Markdown. ZIP size
+// MaxOutputBytes is a fixed internal ceiling on generated Markdown. ZIP size
 // limits do not bound repeated shared strings, merged cells or dense tables.
-const maxOutputBytes uint64 = 64 << 20
+const MaxOutputBytes uint64 = 64 << 20
 
-func New() *Writer { return &Writer{limit: maxOutputBytes} }
+func New() *Writer { return &Writer{limit: MaxOutputBytes} }
 
 func (w *Writer) Err() error { return w.err }
+
+// Fail records the first error from a nested renderer and stops further writes.
+func (w *Writer) Fail(err error) {
+	if w.err == nil {
+		w.err = err
+	}
+}
 
 // Admit checks projected bytes before callers allocate expanded content.
 // It does not reserve bytes; write accounts for the actual emitted output.
@@ -41,7 +51,7 @@ func (w *Writer) Admit(n uint64) bool {
 		return false
 	}
 	if n > w.limit-uint64(w.b.Len()) {
-		w.err = fmt.Errorf("%w: Markdown exceeds %d bytes", opc.ErrResourceLimit, w.limit)
+		w.err = fmt.Errorf("%w: Markdown exceeds %d bytes", model.ErrResourceLimit, w.limit)
 		return false
 	}
 	return true
@@ -71,11 +81,23 @@ func (w *Writer) String() string {
 	if s == "" {
 		return ""
 	}
+	if len(s) < w.b.Len() {
+		return w.b.String()[:len(s)+1]
+	}
 	return s + "\n"
 }
 
 // Len reports how many bytes have been written.
 func (w *Writer) Len() int { return w.b.Len() }
+
+// Footnote indents continuation paragraphs under a Markdown note definition.
+func (w *Writer) Footnote(label, body string) {
+	body = strings.TrimSpace(body)
+	if !w.Admit(uint64(len(body)) + 4*uint64(strings.Count(body, "\n"))) {
+		return
+	}
+	w.Block("[^" + label + "]: " + strings.ReplaceAll(body, "\n", "\n    "))
+}
 
 // startBlock emits the blank line separating this block from the previous one.
 // A run of list items ends here, so the following block is set off from it.
@@ -139,7 +161,7 @@ func (w *Writer) Heading(level int, text string) {
 func (w *Writer) ListItem(depth, number int, text string) {
 	marker := "-"
 	if number > 0 {
-		marker = itoa(number) + "."
+		marker = strconv.Itoa(number) + "."
 	}
 	w.listItem(depth, marker, text)
 }
@@ -147,7 +169,7 @@ func (w *Writer) ListItem(depth, number int, text string) {
 // OrderedListItem includes a zero start, which is a valid CommonMark ordered
 // marker. ListItem retains its zero-as-bullet convention for existing callers.
 func (w *Writer) OrderedListItem(depth, number int, text string) {
-	w.listItem(depth, itoa(number)+".", text)
+	w.listItem(depth, strconv.Itoa(number)+".", text)
 }
 
 func (w *Writer) listItem(depth int, marker, text string) {
@@ -201,11 +223,21 @@ func (w *Writer) Table(rows [][]string) {
 	for _, row := range rows {
 		cols = max(cols, len(row))
 	}
-	if cols == 0 || !w.AdmitTable(len(rows)+1, cols) {
+	w.TableRows(len(rows), cols, slices.Values(rows))
+}
+
+// TableRows streams a table of known dimensions, padding short rows. The
+// iterator may reuse each row once yield returns. This keeps large CSV files
+// and repeated spreadsheet rows from requiring a second dense copy.
+func (w *Writer) TableRows(count, cols int, rows iter.Seq[[]string]) {
+	if count == 0 || cols == 0 || !w.AdmitTable(count+1, cols) {
 		return
 	}
-	w.startBlock()
-	writeRow := func(row []string) {
+	first := true
+	for row := range rows {
+		if first {
+			w.startBlock()
+		}
 		w.write("|")
 		for col := 0; col < cols; col++ {
 			w.write(" ")
@@ -215,20 +247,19 @@ func (w *Writer) Table(rows [][]string) {
 			w.write(" |")
 		}
 		w.write("\n")
-	}
-	writeRow(rows[0])
-	w.write("|")
-	for col := 0; col < cols; col++ {
-		w.write(" --- |")
-	}
-	w.write("\n")
-	for _, row := range rows[1:] {
+		if first {
+			first = false
+			w.write("|")
+			for col := 0; col < cols; col++ {
+				w.write(" --- |")
+			}
+			w.write("\n")
+			w.pendingBreak = true
+		}
 		if w.Err() != nil {
 			return
 		}
-		writeRow(row)
 	}
-	w.pendingBreak = true
 }
 
 // Image writes an image reference as its own block.
@@ -244,19 +275,22 @@ func (w *Writer) Image(alt, src string) {
 // the ends. Alt text is authored as free-form prose and routinely contains
 // newlines, which would split a Markdown image across lines and break it.
 func FlattenSpace(s string) string {
+	const spaces = " \t\n\r\v\f"
+	s = strings.Trim(s, spaces)
+	if !strings.ContainsAny(s, spaces[1:]) && !strings.Contains(s, "  ") {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
-	space := false
-	for _, r := range s {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
-			space = true
-			continue
+	for len(s) > 0 {
+		i := strings.IndexAny(s, spaces)
+		if i < 0 {
+			b.WriteString(s)
+			break
 		}
-		if space && b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		space = false
-		b.WriteRune(r)
+		b.WriteString(s[:i])
+		b.WriteByte(' ')
+		s = strings.TrimLeft(s[i:], spaces)
 	}
 	return b.String()
 }
@@ -270,26 +304,4 @@ func allEmpty(rows [][]string) bool {
 		}
 	}
 	return true
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

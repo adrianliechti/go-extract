@@ -1,15 +1,13 @@
 package pdf
 
 import (
-	"context"
-
-	"github.com/pdfcpu/pdfcpu/pkg/font"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
+	"github.com/adrianliechti/go-extract/internal/pdf/content"
+	"github.com/adrianliechti/go-extract/internal/pdf/reader"
 )
 
 // fontWidths holds the glyph metrics needed to advance the text matrix.
 type fontWidths struct {
+	core *[256]uint16
 	// widths maps a character code (or CID) to its width in font units.
 	widths map[uint16]uint16
 	// defaultWidth applies to codes absent from widths (CID fonts' DW).
@@ -59,40 +57,18 @@ func (fw *fontWidths) stringWidth(raw []byte, fontSize, charSpacing, wordSpacing
 }
 
 func (fw *fontWidths) widthFor(code uint16) uint16 {
+	if fw.core != nil && code < 256 {
+		return fw.core[code]
+	}
 	if w, ok := fw.widths[code]; ok {
 		return w
 	}
 	return fw.defaultWidth
 }
 
-// coreFontWidths supplies the metrics that standard Type 1 fonts are allowed
-// to omit from their font dictionary. pdfcpu ships the AFM data for all 14
-// core fonts; using it avoids zero-width text and a stalled text matrix.
-func coreFontWidths(ctx context.Context, name string) *fontWidths {
-	if !font.IsCoreFont(name) {
-		return nil
-	}
-	widths := make(map[uint16]uint16, 256)
-	for code := 0; code < 256; code++ {
-		w, err := font.CharWidth(ctx, name, rune(code))
-		if err != nil {
-			return nil
-		}
-		if w < 0 {
-			w = 0
-		}
-		widths[uint16(code)] = uint16(min(w, 0xFFFF))
-	}
-	return &fontWidths{
-		widths:     widths,
-		spaceWidth: widths[32],
-		unitsScale: 0.001,
-	}
-}
-
 // parseFontWidths reads glyph metrics from a font dictionary, dispatching on
 // Subtype. Fonts whose subtype carries no width table return nil.
-func parseFontWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
+func parseFontWidths(xref *reader.File, font content.Dict) *fontWidths {
 	switch nameOf(xref, font["Subtype"]) {
 	case "Type0":
 		return parseType0Widths(xref, font)
@@ -104,7 +80,7 @@ func parseFontWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
 
 // parseSimpleWidths reads FirstChar/LastChar/Widths for a simple font, and
 // FontMatrix for Type3 fonts whose glyph space is not the 1000-unit grid.
-func parseSimpleWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
+func parseSimpleWidths(xref *reader.File, font content.Dict) *fontWidths {
 	first, ok := intOf(xref, font["FirstChar"])
 	if !ok {
 		return nil
@@ -116,7 +92,7 @@ func parseSimpleWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
 	if first < 0 || first > 0xFF || last < first || last > 0xFF {
 		return nil
 	}
-	arr := arrayOf(xref, font["Widths"])
+	arr := xref.Array(font["Widths"])
 	if arr == nil {
 		return nil
 	}
@@ -140,7 +116,7 @@ func parseSimpleWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
 	}
 
 	unitsScale := float32(0.001)
-	if fm := arrayOf(xref, font["FontMatrix"]); len(fm) > 0 {
+	if fm := xref.Array(font["FontMatrix"]); len(fm) > 0 {
 		if v, ok := floatOf(xref, fm[0]); ok {
 			unitsScale = absF32(v)
 		}
@@ -170,12 +146,12 @@ func parseSimpleWidths(xref *model.XRefTable, font types.Dict) *fontWidths {
 }
 
 // parseType0Widths reads the descendant CIDFont's W array and DW default.
-func parseType0Widths(xref *model.XRefTable, font types.Dict) *fontWidths {
-	desc := arrayOf(xref, font["DescendantFonts"])
+func parseType0Widths(xref *reader.File, font content.Dict) *fontWidths {
+	desc := xref.Array(font["DescendantFonts"])
 	if len(desc) == 0 {
 		return nil
 	}
-	cidFont := dictOf(xref, desc[0])
+	cidFont := xref.Dict(desc[0])
 	if cidFont == nil {
 		return nil
 	}
@@ -186,7 +162,7 @@ func parseType0Widths(xref *model.XRefTable, font types.Dict) *fontWidths {
 	}
 
 	widths := map[uint16]uint16{}
-	if w := arrayOf(xref, cidFont["W"]); w != nil {
+	if w := xref.Array(cidFont["W"]); w != nil {
 		parseCIDWidths(xref, w, widths)
 	}
 
@@ -221,7 +197,7 @@ func parseType0Widths(xref *model.XRefTable, font types.Dict) *fontWidths {
 // parseCIDWidths expands a CIDFont W array. Entries take one of two forms:
 // `c [w1 w2 …]` assigns consecutive widths from c, and `cFirst cLast w`
 // assigns a uniform width across an inclusive range.
-func parseCIDWidths(xref *model.XRefTable, w types.Array, out map[uint16]uint16) {
+func parseCIDWidths(xref *reader.File, w content.Array, out map[uint16]uint16) {
 	for i := 0; i < len(w); {
 		startCID, ok := intOf(xref, w[i])
 		if !ok {
@@ -233,7 +209,7 @@ func parseCIDWidths(xref *model.XRefTable, w types.Array, out map[uint16]uint16)
 			return
 		}
 
-		if arr := arrayOf(xref, w[i]); arr != nil {
+		if arr := xref.Array(w[i]); arr != nil {
 			for j, o := range arr {
 				cid := startCID + int64(j)
 				if cid < 0 || cid > 0xFFFF {

@@ -1,13 +1,18 @@
 package ooxml
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"errors"
 	"mime"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/adrianliechti/go-extract/internal/archive"
 	"github.com/adrianliechti/go-extract/internal/model"
+	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
 )
 
 // Extractor adapts the OOXML converter to the unified extraction interface.
@@ -22,7 +27,24 @@ func NewExtractor(opts Options) *Extractor {
 
 // Supports reports whether input is a supported Office Open XML package.
 func (e *Extractor) Supports(input model.Input) bool {
-	_, err := Detect(input.Data)
+	if !archive.HasZIPMagic(input.Data) {
+		return false
+	}
+	_, err := detect(input.Data, e.Options.limits())
+	if errors.Is(err, ErrResourceLimit) {
+		// A limit can stop detection before the main part is known. Keep a
+		// recognizable Office package from falling through as a plain ZIP.
+		if bytes.Contains(input.Data, []byte("[Content_Types].xml")) {
+			return true
+		}
+		ext := filepath.Ext(input.Name)
+		media, _, _ := mime.ParseMediaType(input.MediaType)
+		for _, ft := range officeFileTypes {
+			if strings.EqualFold(ft.extension, ext) || strings.EqualFold(ft.mediaType, media) {
+				return true
+			}
+		}
+	}
 	return err == nil
 }
 
@@ -39,6 +61,34 @@ func (e *Extractor) Extract(ctx context.Context, input model.Input) (*model.Docu
 		return nil, err
 	}
 
+	return asDocument(input, doc), nil
+}
+
+// ExtractOpened tries an already indexed ZIP. A content type map alone
+// does not identify Word, Excel, or PowerPoint. Other OPC formats can
+// still be handled as ordinary archives.
+func (e *Extractor) ExtractOpened(ctx context.Context, input model.Input, zr *zip.Reader) (*model.Document, error) {
+	pkg, err := opc.OpenReader(zr, e.Options.limits())
+	if err != nil {
+		if errors.Is(err, ErrResourceLimit) {
+			return nil, err
+		}
+		return nil, model.ErrUnsupportedFormat
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	doc, err := convertPackage(pkg, e.Options)
+	if errors.Is(err, ErrNotOOXML) || errors.Is(err, ErrUnsupportedFormat) {
+		return nil, model.ErrUnsupportedFormat
+	}
+	if err != nil {
+		return nil, err
+	}
+	return asDocument(input, doc), nil
+}
+
+func asDocument(input model.Input, doc *Document) *model.Document {
 	format, mediaType := unifiedFormat(doc.Format, input)
 	metadata := make(map[string]string)
 	if doc.Title != "" {
@@ -68,7 +118,7 @@ func (e *Extractor) Extract(ctx context.Context, input model.Input) (*model.Docu
 		Markdown:    doc.Markdown,
 		Metadata:    metadata,
 		Attachments: attachments,
-	}, nil
+	}
 }
 
 type officeFileType struct {

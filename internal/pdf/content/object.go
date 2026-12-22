@@ -1,13 +1,11 @@
-// Package content tokenizes PDF content streams into operator/operand pairs.
-//
-// It deliberately uses its own object model rather than pdfcpu's: content
-// stream strings carry arbitrary bytes whose interpretation depends on the
-// active font's encoding, so they must survive tokenization unmodified.
+// Package content reads PDF objects and tokenizes page content streams.
+// Strings carry arbitrary bytes whose interpretation depends on the active
+// font's encoding, so they must survive tokenization unmodified.
 package content
 
 import "fmt"
 
-// Object is an operand appearing in a content stream.
+// Object is a PDF value, either in a file or a content stream.
 type Object interface{ object() }
 
 type (
@@ -28,6 +26,14 @@ type (
 	Bool bool
 	// Null is the PDF null operand.
 	Null struct{}
+	// Ref identifies an indirect object by number and generation.
+	Ref struct{ ID, Generation int }
+	// Stream stores the original, still filtered bytes of an indirect stream.
+	Stream struct {
+		Dict
+		Ref Ref
+		Raw []byte
+	}
 )
 
 func (Integer) object() {}
@@ -38,6 +44,8 @@ func (Array) object()   {}
 func (Dict) object()    {}
 func (Bool) object()    {}
 func (Null) object()    {}
+func (Ref) object()     {}
+func (*Stream) object() {}
 
 // Operation is a single content stream instruction: an operator preceded by
 // the operands it consumes.

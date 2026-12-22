@@ -2,6 +2,8 @@ package ooxml_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/adrianliechti/go-extract/internal/model"
@@ -77,4 +79,30 @@ func minimalOfficePackage(t *testing.T, mainPart string) []byte {
 		{name: "_rels/.rels", text: rootDocumentRels(mainPart)},
 		{name: mainPart, text: `<?xml version="1.0"?><root/>`},
 	})
+}
+
+func TestDetectionUsesConfiguredPackageLimits(t *testing.T) {
+	parts := []testPackagePart{
+		{name: "[Content_Types].xml", text: basicContentTypes()},
+		{name: "_rels/.rels", text: rootDocumentRels("word/document.xml")},
+		{name: "word/document.xml", text: "<document><body/></document>"},
+	}
+	for i := 0; i < 4094; i++ {
+		parts = append(parts, testPackagePart{name: fmt.Sprintf("parts/part%d", i)})
+	}
+	input := model.Input{Data: buildOOXML(t, parts)}
+	small := ooxml.NewExtractor(ooxml.Options{})
+	if !small.Supports(input) {
+		t.Fatal("Office package would fall back to plain ZIP")
+	}
+	if _, err := small.Extract(t.Context(), input); !errors.Is(err, ooxml.ErrResourceLimit) {
+		t.Fatalf("expected entry limit, got %v", err)
+	}
+	large := ooxml.NewExtractor(ooxml.Options{MaxArchiveEntries: 5000})
+	if !large.Supports(input) {
+		t.Fatal("did not respect the configured entry limit during detection")
+	}
+	if _, err := large.Extract(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
 }

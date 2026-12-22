@@ -1,7 +1,9 @@
 package docx
 
 import (
+	"math"
 	"strconv"
+	"strings"
 
 	"github.com/adrianliechti/go-extract/internal/ooxml/opc"
 )
@@ -23,12 +25,18 @@ type numbering struct {
 }
 
 type numLevel struct {
-	Format  string // decimal, bullet, lowerLetter, ...
-	Start   int
-	Restart int // one-based ancestor threshold; zero means never restart
+	Hidden, Legal bool
+	Text, Style   string
+	Format        string // decimal, bullet, lowerLetter, ...
+	Start         int
+	Restart       int // one-based ancestor threshold; zero means never restart
 }
 
 type xmlNumLevel struct {
+	Text    *val   `xml:"lvlText"`
+	Style   *val   `xml:"pStyle"`
+	Legal   *onOff `xml:"isLgl"`
+	Vanish  *onOff `xml:"rPr>vanish"`
 	ILvl    string `xml:"ilvl,attr"`
 	Start   *val   `xml:"start"`
 	NumFmt  *val   `xml:"numFmt"`
@@ -40,7 +48,11 @@ func (lv xmlNumLevel) definition(index int) numLevel {
 	if restart < 0 || restart > index {
 		restart = index
 	}
-	return numLevel{Format: valOr(lv.NumFmt, "decimal"), Start: listStart(lv.Start), Restart: restart}
+	return numLevel{
+		Format: valOr(lv.NumFmt, "decimal"), Start: listStart(lv.Start),
+		Restart: restart, Hidden: lv.Vanish.on(), Legal: lv.Legal.on(),
+		Text: valOr(lv.Text, ""), Style: valOr(lv.Style, ""),
+	}
 }
 
 func listStart(value *val) int {
@@ -198,4 +210,126 @@ func intOr(v *val, def int) int {
 		return def
 	}
 	return n
+}
+
+type listKey struct {
+	id       string
+	level    int
+	abstract bool
+}
+
+func (n *numbering) key(id string, level int) listKey {
+	if abstract, ok := n.numToAbstract[id]; ok {
+		return listKey{id: abstract, level: level, abstract: true}
+	}
+	return listKey{id: id, level: level}
+}
+
+// nextCounter advances an abstract list's count and resets only descendants
+// whose own restart threshold includes this occurrence of an ancestor.
+func (c *converter) nextCounter(numID string, level, start int) int {
+	key := c.num.key(numID, level)
+	cur, seen := c.listCounters[key]
+	if !seen {
+		cur = start
+	} else if cur < math.MaxInt {
+		cur++
+	}
+	instance := listKey{id: numID, level: level}
+	if override, ok := c.num.starts[numID][level]; ok && !c.startedLists[instance] {
+		cur = override
+	}
+	c.startedLists[instance] = true
+	c.listCounters[key] = cur
+
+	for deeper := level + 1; deeper < 9; deeper++ {
+		threshold := deeper
+		if definition, ok := c.num.lookup(numID, deeper); ok {
+			threshold = definition.Restart
+		}
+		if level < threshold {
+			key.level = deeper
+			delete(c.listCounters, key)
+		}
+	}
+	return cur
+}
+
+// A heading uses the authored label (e.g. "%1.%2.") rather than a Markdown
+// list marker. A skipped ancestor contributes its start value without
+// consuming it, so the first actual paragraph at that level still starts there.
+func (c *converter) headingNumber(id string, level int) string {
+	lv, ok := c.num.lookup(id, level)
+	if !ok {
+		return ""
+	}
+	c.nextCounter(id, level, lv.Start)
+	if lv.Format == "bullet" || lv.Format == "none" || lv.Hidden && !c.opts.IncludeHidden || len(lv.Text) > 4096 {
+		return ""
+	}
+	var b strings.Builder
+	var markers [9]string
+	for i := 0; i < len(lv.Text); i++ {
+		if lv.Text[i] != '%' || i+1 == len(lv.Text) || lv.Text[i+1] < '1' || lv.Text[i+1] > '9' {
+			b.WriteByte(lv.Text[i])
+			continue
+		}
+		i++
+		index := int(lv.Text[i] - '1')
+		if index > level {
+			continue
+		}
+		if markers[index] == "" {
+			def, ok := c.num.lookup(id, index)
+			if !ok {
+				continue
+			}
+			value, seen := c.listCounters[c.num.key(id, index)]
+			if !seen {
+				value = def.Start
+			}
+			if lv.Legal {
+				def.Format = "decimal"
+			}
+			markers[index] = formatCounter(value, def.Format)
+		}
+		b.WriteString(markers[index])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatCounter(value int, format string) string {
+	// Bound alphabetic repetition for malformed start values.
+	if value > 0 && value <= 3999 {
+		switch format {
+		case "lowerLetter", "upperLetter":
+			letter := 'A' + rune((value-1)%26)
+			if format == "lowerLetter" {
+				letter += 'a' - 'A'
+			}
+			return strings.Repeat(string(letter), (value-1)/26+1)
+		case "lowerRoman", "upperRoman":
+			var b strings.Builder
+			for _, numeral := range [...]struct {
+				n    int
+				text string
+			}{
+				{1000, "M"}, {900, "CM"}, {500, "D"}, {400, "CD"}, {100, "C"}, {90, "XC"},
+				{50, "L"}, {40, "XL"}, {10, "X"}, {9, "IX"}, {5, "V"}, {4, "IV"}, {1, "I"},
+			} {
+				for value >= numeral.n {
+					b.WriteString(numeral.text)
+					value -= numeral.n
+				}
+			}
+			if format == "lowerRoman" {
+				return strings.ToLower(b.String())
+			}
+			return b.String()
+		}
+	}
+	if format == "decimalZero" && value < 10 {
+		return "0" + strconv.Itoa(value)
+	}
+	return strconv.Itoa(value)
 }

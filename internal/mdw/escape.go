@@ -28,8 +28,25 @@ func EscapeText(s string, context TextContext) string {
 // check possible block delimiters at every fragment boundary ("1" + ". item").
 // In headings # cannot close the heading; table newlines cannot end the row.
 func EscapeFragment(s string, context TextContext, lineStart *bool) string {
+	return escapeFragment(s, context, lineStart, false)
+}
+
+// EscapeProse leaves ordinary prose punctuation and automatic links intact.
+// The caller supplies complete text nodes and tracks line starts.
+func EscapeProse(s string, context TextContext, start bool) string {
+	// The HTML renderer supplies complete, already trimmed text nodes.
+	// Most contain no syntax at all and can be used without a copy.
+	if !strings.ContainsAny(s, "\\`*_[]<>!~|&#\r\n") &&
+		(!start || context != Inline || len(s) > 0 && s[0] > ' ' && s[0] < utf8.RuneSelf && blockMarker(s) < 0) {
+		return s
+	}
+	return escapeFragment(s, context, &start, true)
+}
+
+func escapeFragment(s string, context TextContext, lineStart *bool, prose bool) string {
 	var b strings.Builder
-	scan := context == Inline
+	b.Grow(len(s))
+	scan := context == Inline && (!prose || *lineStart)
 	indent := scan && *lineStart
 	wCount, onlyW := 0, true
 	for s != "" {
@@ -75,7 +92,9 @@ func EscapeFragment(s string, context TextContext, lineStart *bool) string {
 			wCount, onlyW = 0, false
 			continue
 		}
-		if strings.ContainsRune("\\`*_[]<>!~&|:@", r) || (r == '#' && context == Heading) || (r == '.' && (wCount >= 3 || onlyW)) {
+		if strings.ContainsRune("\\`*_[]<>!~|", r) || r == '#' && context == Heading ||
+			r == '&' && (!prose || len(s) > 0 && s[0] != ' ') ||
+			!prose && (r == ':' || r == '@' || r == '.' && (wCount >= 3 || onlyW)) {
 			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
@@ -142,6 +161,9 @@ func EscapeURL(s string) string {
 			return ""
 		}
 	}
+	if clean == s && !strings.ContainsAny(s, "()<>\\|\"&") {
+		return s
+	}
 	const hex = "0123456789ABCDEF"
 	var b strings.Builder
 	for _, r := range s {
@@ -178,4 +200,27 @@ func Link(label, target string) string {
 		return "[" + label + "](" + target + ")"
 	}
 	return label
+}
+
+// CodeFence returns a delimiter longer than any backtick run in text.
+func CodeFence(text string, minimum int) string {
+	longest, current := 0, 0
+	for _, r := range text {
+		if r == '`' {
+			current++
+			longest = max(longest, current)
+		} else {
+			current = 0
+		}
+	}
+	return strings.Repeat("`", max(minimum, longest+1))
+}
+
+// CodeSpan preserves authored backticks and adds boundary padding when needed.
+func CodeSpan(text string) string {
+	delimiter := CodeFence(text, 1)
+	if strings.HasPrefix(text, "`") || strings.HasSuffix(text, "`") {
+		text = " " + text + " "
+	}
+	return delimiter + text + delimiter
 }

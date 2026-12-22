@@ -9,71 +9,6 @@ import (
 // lineYTolerance is the baseline spread within which items belong to one line.
 const lineYTolerance float32 = 3.0
 
-// groupIntoLines assembles text items into lines in reading order, one page at
-// a time. Items arrive in content-stream order, which is usually already
-// reading order; pages whose stream order is chaotic are sorted by baseline
-// first. See shouldSortByY.
-func groupIntoLines(items []TextItem, thresholds map[uint32]float32) []TextLine {
-	if len(items) == 0 {
-		return nil
-	}
-
-	byPage := map[uint32][]TextItem{}
-	var pages []uint32
-	for _, it := range items {
-		if _, seen := byPage[it.Page]; !seen {
-			pages = append(pages, it.Page)
-		}
-		byPage[it.Page] = append(byPage[it.Page], it)
-	}
-	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-
-	var out []TextLine
-	for _, page := range pages {
-		threshold, ok := thresholds[page]
-		if !ok {
-			threshold = DefaultAdaptiveThreshold
-		}
-		out = append(out, groupPageLines(byPage[page], threshold)...)
-	}
-	return out
-}
-
-// groupPageLines groups one page's items into lines.
-func groupPageLines(items []TextItem, threshold float32) []TextLine {
-	if len(items) == 0 {
-		return nil
-	}
-
-	if shouldSortByY(items) {
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].Y != items[j].Y {
-				return items[i].Y > items[j].Y
-			}
-			return items[i].X < items[j].X
-		})
-	}
-
-	var lines []TextLine
-	for _, item := range items {
-		if n := len(lines); n > 0 && continuesLine(&lines[n-1], &item) {
-			lines[n-1].Items = append(lines[n-1].Items, item)
-			continue
-		}
-		lines = append(lines, TextLine{
-			Items:             []TextItem{item},
-			Y:                 item.Y,
-			Page:              item.Page,
-			AdaptiveThreshold: threshold,
-		})
-	}
-
-	for i := range lines {
-		sortLineItems(lines[i].Items)
-	}
-	return lines
-}
-
 // layoutPageLines groups one page in logical reading order. A sparse vertical
 // gutter creates newspaper-style column flow; items spanning that gutter split
 // the page into vertical zones and remain in their visual position between the
@@ -90,21 +25,24 @@ func layoutPageLines(items []TextItem, tables []*detectedTable, threshold float3
 	if len(items) == 0 {
 		return nil
 	}
-	ordered := orderItemsByColumns(append([]TextItem(nil), items...), 0)
+	ordered := orderItemsByColumns(items, 0)
 	return groupPageLinesInOrder(ordered, threshold)
 }
 
 func groupPageLinesInOrder(items []TextItem, threshold float32) []TextLine {
+	// The page buffer is private to layout. Each line can refer to a
+	// contiguous run without copying all positioned text a second time.
 	var lines []TextLine
-	for _, item := range items {
-		if n := len(lines); n > 0 && item.layoutTable == nil &&
-			lines[n-1].Items[0].layoutTable == nil && continuesLine(&lines[n-1], &item) {
-			lines[n-1].Items = append(lines[n-1].Items, item)
-			continue
+	for start := 0; start < len(items); {
+		item := &items[start]
+		end := start + 1
+		line := TextLine{Items: items[start:end:end], Y: item.Y, Page: item.Page, AdaptiveThreshold: threshold}
+		for end < len(items) && item.layoutTable == nil && items[end].layoutTable == nil && continuesLine(&line, &items[end]) {
+			end++
+			line.Items = items[start:end:end]
 		}
-		lines = append(lines, TextLine{
-			Items: []TextItem{item}, Y: item.Y, Page: item.Page, AdaptiveThreshold: threshold,
-		})
+		lines = append(lines, line)
+		start = end
 	}
 	for i := range lines {
 		sortLineItems(lines[i].Items)
@@ -141,64 +79,42 @@ func orderItemsByColumns(items []TextItem, depth int) []TextItem {
 		return items
 	}
 
-	sortItemsTopDown(spanning)
-	// Coalesce same-baseline spanning fragments into one separator level.
-	var levels [][]TextItem
-	for _, item := range spanning {
-		if len(levels) == 0 || absF32(levels[len(levels)-1][0].Y-item.Y) > lineYTolerance {
-			levels = append(levels, []TextItem{item})
-		} else {
-			levels[len(levels)-1] = append(levels[len(levels)-1], item)
-		}
+	// Walk both columns once from the top. A heading can be split
+	// into multiple runs, including fragments wholly to one side of the
+	// gutter. Keep all the runs at its baseline together.
+	if len(spanning) > 0 {
+		sortItemsTopDown(spanning)
+		sortItemsTopDown(left)
+		sortItemsTopDown(right)
 	}
-	// A full-width run can be split into differently styled items. Fragments
-	// on the same baseline may sit wholly on one side of the gutter; attach
-	// them to the spanning level so the zone bounds do not silently drop them.
-	attachLevelPeers := func(side []TextItem) []TextItem {
-		kept := side[:0]
-		for _, item := range side {
-			attached := false
-			for i := range levels {
-				if absF32(levels[i][0].Y-item.Y) <= lineYTolerance {
-					levels[i] = append(levels[i], item)
-					attached = true
-					break
-				}
-			}
-			if !attached {
-				kept = append(kept, item)
-			}
+	out := items[:0]
+	for len(spanning) > 0 {
+		y := spanning[0].Y
+		level := []TextItem{spanning[0]}
+		spanning = spanning[1:]
+		for len(spanning) > 0 && spanning[0].Y >= y-lineYTolerance {
+			level = append(level, spanning[0])
+			spanning = spanning[1:]
 		}
-		return kept
-	}
-	left = attachLevelPeers(left)
-	right = attachLevelPeers(right)
-
-	var out []TextItem
-	upper := float32(1e30)
-	appendZone := func(lower float32) {
-		var zoneLeft, zoneRight []TextItem
-		for _, item := range left {
-			if item.Y < upper && item.Y > lower {
-				zoneLeft = append(zoneLeft, item)
+		takeZone := func(side []TextItem) []TextItem {
+			n := 0
+			for n < len(side) && side[n].Y > y+lineYTolerance {
+				n++
 			}
-		}
-		for _, item := range right {
-			if item.Y < upper && item.Y > lower {
-				zoneRight = append(zoneRight, item)
+			out = append(out, orderItemsByColumns(side[:n:n], depth+1)...)
+			side = side[n:]
+			for len(side) > 0 && side[0].Y >= y-lineYTolerance {
+				level = append(level, side[0])
+				side = side[1:]
 			}
+			return side
 		}
-		out = append(out, orderItemsByColumns(zoneLeft, depth+1)...)
-		out = append(out, orderItemsByColumns(zoneRight, depth+1)...)
-	}
-	for _, level := range levels {
-		y := level[0].Y
-		appendZone(y + lineYTolerance)
+		left, right = takeZone(left), takeZone(right)
 		sort.SliceStable(level, func(i, j int) bool { return level[i].X < level[j].X })
 		out = append(out, level...)
-		upper = y - lineYTolerance
 	}
-	appendZone(-1e30)
+	out = append(out, orderItemsByColumns(left, depth+1)...)
+	out = append(out, orderItemsByColumns(right, depth+1)...)
 	return out
 }
 
@@ -218,20 +134,31 @@ func sparseVerticalGutter(items []TextItem) (float32, bool) {
 		return 0, false
 	}
 
-	const bins = 160
-	occupancy := make([]int, bins)
+	// Accumulate interval endpoints, then take a prefix sum. A column
+	// line and a full-width heading both take constant work to record.
+	const bins = 320
+	var occupancy [bins + 1]int
 	for _, item := range items {
 		x1, x2 := itemHorizontalBounds(item)
 		lo := max(0, min(bins-1, int((x1-minX)/width*bins)))
 		hi := max(0, min(bins-1, int((x2-minX)/width*bins)))
-		for i := lo; i <= hi; i++ {
-			occupancy[i]++
-		}
+		occupancy[lo]++
+		occupancy[hi+1]--
+	}
+	for i := 1; i < bins; i++ {
+		occupancy[i] += occupancy[i-1]
 	}
 	// Full-width headings, captions, and separators legitimately cross a
 	// column gutter. Treat a small number of crossings as sparse occupancy.
 	maxOccupancy := max(2, len(items)/20)
-	minRun := max(2, int(maxF32(15, medianItemFontSize(items)*1.5)/width*bins))
+	font := medianItemFontSize(items)
+	minGap := maxF32(15, font*1.5)
+	// In dense newspapers the gutter can be narrower than a single
+	// character. Many lines of evidence make a smaller threshold viable.
+	if len(items) >= 24 {
+		minGap = maxF32(6, font*.65)
+	}
+	minRun := max(2, int(minGap/width*bins))
 	bestStart, bestEnd := -1, -1
 	for i := 1; i < bins-1; {
 		if occupancy[i] > maxOccupancy {
@@ -276,7 +203,7 @@ func sparseVerticalGutter(items []TextItem) (float32, bool) {
 		}
 	}
 	verticalOverlap := minF32(leftMaxY, rightMaxY) - maxF32(leftMinY, rightMinY)
-	if left < 2 || right < 2 || verticalOverlap < medianItemFontSize(items)*2 || crossing > (left+right)/2 {
+	if left < 2 || right < 2 || verticalOverlap < font*2 || crossing > (left+right)/2 {
 		return 0, false
 	}
 	return split, true
@@ -396,34 +323,11 @@ func splitAcrossGutter(line *TextLine, item *TextItem) bool {
 	return startsLower || styleMismatch
 }
 
-// shouldSortByY reports whether a page's stream order is too chaotic to use as
-// reading order. A well-ordered document progresses down the page, so a high
-// proportion of large upward jumps means the stream order cannot be trusted.
-func shouldSortByY(items []TextItem) bool {
-	if len(items) < 5 {
-		return false
-	}
-
-	const jumpThreshold = 50.0
-	var up, down int
-	for i := 1; i < len(items); i++ {
-		switch delta := items[i].Y - items[i-1].Y; {
-		case delta > jumpThreshold:
-			up++
-		case delta < -jumpThreshold:
-			down++
-		}
-	}
-
-	total := up + down
-	if total < 3 {
-		return false
-	}
-	return float32(up) > float32(total)*0.4
-}
-
 // sortLineItems orders a line's items along its reading direction.
 func sortLineItems(items []TextItem) {
+	if len(items) < 2 {
+		return
+	}
 	refs := make([]*TextItem, len(items))
 	for i := range items {
 		refs[i] = &items[i]
@@ -454,13 +358,15 @@ type fontStats struct {
 	sizeCounts map[int]int
 }
 
-// calculateFontStats counts font sizes across items. Sizes below 9pt are
-// ignored so that footnotes and captions cannot become the body size.
-func calculateFontStats(items []TextItem) fontStats {
+// Count only body and heading text. Table cells, images and small
+// footnotes should not determine the document's predominant font.
+func calculateFontStats(lines []TextLine) fontStats {
 	counts := map[int]int{}
-	for _, it := range items {
-		if it.FontSize >= 9.0 {
-			counts[int(it.FontSize*10)]++
+	for _, line := range lines {
+		for _, it := range line.Items {
+			if it.FontSize >= 9 && (it.Type.Kind == KindText || it.Type.Kind == KindFormField) {
+				counts[int(it.FontSize*10)]++
+			}
 		}
 	}
 

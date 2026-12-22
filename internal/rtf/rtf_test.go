@@ -60,3 +60,34 @@ func TestExtractor(t *testing.T) {
 		t.Fatalf("Document = %#v", doc)
 	}
 }
+
+func TestTablesAndHeaderlessFragments(t *testing.T) {
+	const rows = `{\trowd\intbl Name\cell Count\cell\row}{\trowd\intbl A|B\cell 3\cell\row}`
+	e := rtf.NewExtractor(rtf.Options{})
+	if e.Supports(model.Input{Data: []byte(rows)}) {
+		t.Fatal("accepted a fragment without an RTF hint")
+	}
+	for _, input := range []model.Input{
+		{Name: "export.RTF", Data: []byte(rows)},
+		{MediaType: "application/rtf", Data: []byte(rows)},
+		{Data: []byte(`{\rtf1\ansi ` + rows + `}`)},
+	} {
+		doc, err := e.Extract(t.Context(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "| Name | Count |\n| --- | --- |\n| A\\|B | 3 |"; doc.Markdown != want {
+			t.Errorf("table = %q, want %q", doc.Markdown, want)
+		}
+	}
+	if text := rtf.ToText([]byte(rows), rtf.Options{}); text != "Name\tCount\nA|B\t3" {
+		t.Errorf("plain text = %q", text)
+	}
+}
+
+func TestUnicodeFieldsAndBinary(t *testing.T) {
+	const src = `{\rtf1\ansi\ansicpg932 \'93\'fa\'96\'7b \u-10179?\u-8704? {\field{\fldinst HYPERLINK "hidden"}{\fldrslt Link}}{\pict\bin5 }a{bc} ok}`
+	if got := rtf.ToText([]byte(src), rtf.Options{}); got != "日本 😀 Link ok" {
+		t.Fatalf("text = %q", got)
+	}
+}
